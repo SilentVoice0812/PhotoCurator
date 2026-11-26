@@ -37,7 +37,7 @@ from ..llm.prompts import PROMPT_VERSION
 from ..pipeline.dedup import PhotoRef, group_similar, parse_exif_datetime
 from ..pipeline.exporter import build_plan, execute_export
 from ..pipeline.orchestrator import Pipeline
-from ..pipeline.scanner import open_image
+from ..pipeline.scanner import make_thumb, open_image
 from ..scoring.classifier import classifier_status
 from ..scoring.deterministic import template_suggestions
 from ..scoring.fusion import spearman
@@ -464,12 +464,29 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
 
     @app.get("/api/thumb/{photo_id}")
     def get_thumb(photo_id: int) -> FileResponse:
-        row = state.db.query_one("SELECT thumb_path FROM photos WHERE id=?", (photo_id,))
-        if row is None or not row["thumb_path"]:
-            raise HTTPException(404, "无缩略图")
-        p = Path(row["thumb_path"])
-        if not p.exists():
-            raise HTTPException(404, "缩略图文件缺失")
+        row = state.db.query_one(
+            "SELECT thumb_path, path, sha256 FROM photos WHERE id=?", (photo_id,)
+        )
+        if row is None:
+            raise HTTPException(404, "照片不存在")
+        p = Path(row["thumb_path"]) if row["thumb_path"] else None
+        # 旧批次可能因为缺 scipy 没生成缩略图；这里按需补生成并回写缓存，
+        # 用户无需重新扫描就能看到预览。
+        if p is None or not p.exists():
+            src = Path(row["path"])
+            if not src.exists():
+                raise HTTPException(404, "原图缺失")
+            try:
+                img = open_image(src)
+                try:
+                    p = Path(make_thumb(img, state.cfg.thumb_dir, row["sha256"]))
+                finally:
+                    img.close()
+                state.db.execute(
+                    "UPDATE photos SET thumb_path=? WHERE id=?", (str(p), photo_id)
+                )
+            except Exception as exc:
+                raise HTTPException(404, f"生成缩略图失败：{exc}")
         return FileResponse(p, media_type="image/jpeg")
 
     @app.get("/api/preview/{photo_id}")
@@ -631,7 +648,8 @@ def _photo_brief(r) -> dict[str, Any]:
         "id": r["id"],
         "rel_path": r["rel_path"],
         "name": Path(r["rel_path"]).name,
-        "thumb_url": f"/api/thumb/{r['id']}",
+        # v=2 让升级前缓存的 404 失效，按需生成的缩略图立即可见
+        "thumb_url": f"/api/thumb/{r['id']}?v=2",
         "width": r["width"],
         "height": r["height"],
         "format": r["format"],

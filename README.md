@@ -155,6 +155,8 @@ pyinstaller photocurator.spec --noconfirm --clean
 - 数据目录默认 `~/.photocurator/`（数据库 + 缩略图 + 模型缓存），与 exe 位置解耦。
 - 「浏览」按钮调用 pywebview 原生文件夹对话框（打包版不含 tkinter）；选源目录后目标目录自动派生为 `源目录/like`，可手改。
 - 扫描/评分按**每张照片**上报进度，列表实时刷新并显示「发现中 / 评分中 / 已评分」；任务结束后显示汇总条。`source/like/` 会被扫描器跳过，避免导出结果被二次导入。
+- pHash 改为纯 numpy DCT 实现，不再依赖被打包排除的 scipy；缩略图生成优先于哈希，且 `/api/thumb/{id}` 会在旧记录缺图时按需补生成。
+- SQLite 写入对 locked/busy 做短时重试；桌面启动器用文件锁阻止同一数据目录被多个实例同时打开。
 
 ### 真实照片大模型点评实测（MiniMax-M3）
 

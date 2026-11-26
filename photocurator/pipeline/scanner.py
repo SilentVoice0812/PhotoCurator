@@ -33,7 +33,7 @@ RAW_EXTENSIONS: frozenset[str] = frozenset({
 })
 
 #: 元数据解析版本：EXIF 提取逻辑变更时递增，旧缓存自动失效
-META_VERSION = 2
+META_VERSION = 3  # v3: 无 scipy 的 pHash + 缩略图优先生成
 
 #: 缩略图长边像素
 THUMB_EDGE = 640
@@ -295,9 +295,26 @@ def make_thumb(img: Image.Image, thumb_dir: Path, digest: str, edge: int = THUMB
     return str(dest)
 
 
-def compute_phash(img: Image.Image) -> str:
-    """感知哈希（用于连拍/相似分组）。"""
-    return str(imagehash.phash(img.convert("RGB")))
+def compute_phash(img: Image.Image, hash_size: int = 8, highfreq_factor: int = 4) -> str:
+    """感知哈希（用于连拍/相似分组）。
+
+    用 numpy 直接算 DCT-II，不依赖 ``imagehash.phash`` 背后的 scipy ——
+    打包版为了体积排除了 scipy，原来这里会抛 ModuleNotFoundError，
+    连带后面的缩略图生成一起被跳过。
+    """
+    size = hash_size * highfreq_factor
+    pixels = np.asarray(
+        img.convert("L").resize((size, size), Image.Resampling.LANCZOS),
+        dtype=np.float64,
+    )
+    x = np.arange(size)
+    basis = np.cos(np.pi * x[:, None] * (2 * x[None, :] + 1) / (2 * size))
+    dct = basis @ pixels @ basis.T
+    low = dct[:hash_size, :hash_size]
+    # 与 imagehash.phash 一致：排除直流分量，以剩余系数中位数为阈值
+    bits = (low > np.median(low[1:, :])).flatten()
+    value = int("".join("1" if b else "0" for b in bits), 2)
+    return f"{value:0{(len(bits) + 3) // 4}x}"
 
 
 def compute_dhash(img: Image.Image) -> str:
@@ -467,21 +484,27 @@ class Scanner:
         phash: str | None = None
         thumb_path: str | None = None
         exif: dict[str, object] = {}
+        img: Image.Image | None = None
 
         try:
             img = open_image(path)
             width, height = img.size
             exif = extract_exif(path, img)
-            phash = compute_phash(img)
+            # 缩略图优先：任何哈希/EXIF 异常都不能让列表失去预览
             thumb_path = make_thumb(img, self.thumb_dir, digest)
         except Exception as exc:  # 损坏文件 / 缺依赖
             decode_error = f"{type(exc).__name__}: {exc}"[:500]
-        finally:
-            if img is not None:
-                try:
-                    img.close()
-                except Exception:
-                    pass
+        if img is not None:
+            try:
+                phash = compute_phash(img)
+            except Exception as exc:  # 哈希失败只影响去重，不影响扫描与缩略图
+                decode_error = (decode_error + " | " if decode_error else "") + \
+                    f"phash: {type(exc).__name__}: {exc}"[:300]
+        if img is not None:
+            try:
+                img.close()
+            except Exception:
+                pass
 
         return ScanResult(
             path=path,

@@ -202,19 +202,37 @@ class Database:
             self.conn.commit()
 
     # -- 通用辅助 -------------------------------------------------------
+    @staticmethod
+    def _with_retry(action):
+        """短时重试 SQLite 的 locked/busy，避免多进程瞬时争用导致整个任务失败。"""
+        for attempt in range(8):
+            try:
+                return action()
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if ("locked" not in msg and "busy" not in msg) or attempt == 7:
+                    raise
+                time.sleep(0.1 * (attempt + 1))
+
     def execute(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
-        with self._write_lock:
-            cur = self.conn.execute(sql, tuple(params))
-            self.conn.commit()
-            return cur
+        def _action() -> sqlite3.Cursor:
+            with self._write_lock:
+                cur = self.conn.execute(sql, tuple(params))
+                self.conn.commit()
+                return cur
+        return self._with_retry(_action)
 
     def executemany(self, sql: str, seq: Iterable[Iterable[Any]]) -> None:
-        with self._write_lock:
-            self.conn.executemany(sql, [tuple(r) for r in seq])
-            self.conn.commit()
+        def _action() -> None:
+            with self._write_lock:
+                self.conn.executemany(sql, [tuple(r) for r in seq])
+                self.conn.commit()
+        self._with_retry(_action)
 
     def query(self, sql: str, params: Iterable[Any] = ()) -> list[sqlite3.Row]:
-        return list(self.conn.execute(sql, tuple(params)).fetchall())
+        return self._with_retry(
+            lambda: list(self.conn.execute(sql, tuple(params)).fetchall())
+        )
 
     def query_one(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Row | None:
         return self.conn.execute(sql, tuple(params)).fetchone()
@@ -248,17 +266,21 @@ class Database:
             data["meta_version"] = 0
         placeholders = ", ".join(f":{c}" for c in cols)
         updates = ", ".join(f"{c}=excluded.{c}" for c in cols if c not in ("path",))
-        with self._write_lock:
-            cur = self.conn.execute(
-                f"INSERT INTO photos ({', '.join(cols)}) VALUES ({placeholders}) "
-                f"ON CONFLICT(path) DO UPDATE SET {updates}",
-                data,
-            )
-            self.conn.commit()
-            if cur.lastrowid:
-                row = self.conn.execute("SELECT id FROM photos WHERE path=?", (rec["path"],)).fetchone()
-                return int(row["id"])
-        return int(cur.lastrowid or 0)
+        def _action() -> int:
+            with self._write_lock:
+                cur = self.conn.execute(
+                    f"INSERT INTO photos ({', '.join(cols)}) VALUES ({placeholders}) "
+                    f"ON CONFLICT(path) DO UPDATE SET {updates}",
+                    data,
+                )
+                self.conn.commit()
+                if cur.lastrowid:
+                    row = self.conn.execute(
+                        "SELECT id FROM photos WHERE path=?", (rec["path"],)
+                    ).fetchone()
+                    return int(row["id"])
+                return int(cur.lastrowid or 0)
+        return self._with_retry(_action)
 
     def set_score(
         self, photo_id: int, metric: str, raw: float | None,
@@ -285,16 +307,18 @@ class Database:
     def set_classification(
         self, photo_id: int, categories: list[tuple[str, float]], version: str = "v1"
     ) -> None:
-        with self._write_lock:
-            self.conn.execute(
-                "DELETE FROM classifications WHERE photo_id=? AND version=?", (photo_id, version)
-            )
-            self.conn.executemany(
-                "INSERT INTO classifications(photo_id, category, confidence, rank, version, created_at) "
-                "VALUES(?,?,?,?,?,strftime('%s','now'))",
-                [(photo_id, c, conf, i, version) for i, (c, conf) in enumerate(categories)],
-            )
-            self.conn.commit()
+        def _action() -> None:
+            with self._write_lock:
+                self.conn.execute(
+                    "DELETE FROM classifications WHERE photo_id=? AND version=?", (photo_id, version)
+                )
+                self.conn.executemany(
+                    "INSERT INTO classifications(photo_id, category, confidence, rank, version, created_at) "
+                    "VALUES(?,?,?,?,?,strftime('%s','now'))",
+                    [(photo_id, c, conf, i, version) for i, (c, conf) in enumerate(categories)],
+                )
+                self.conn.commit()
+        self._with_retry(_action)
 
     def get_classification(self, photo_id: int, version: str | None = None) -> list[sqlite3.Row]:
         if version:
