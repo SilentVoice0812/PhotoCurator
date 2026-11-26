@@ -856,7 +856,13 @@ function selftest(){
   ok("radar-present", !!$("#insp-body svg"));
   const pass = out.every(x=>x.startsWith("PASS"));
   const el = $("#selftest-output");
-  if(el) el.textContent = "SELFTEST: " + (pass?"PASS":"FAIL") + " | " + out.join(" | ");
+  const summary = "SELFTEST: " + (pass?"PASS":"FAIL") + " | " + out.join(" | ");
+  if(el) el.textContent = summary;
+  const t = $("#toast");
+  if(t){
+    t.textContent = (pass?"自检通过":"自检失败") + " · " + out.filter(x=>x.startsWith("PASS")).length + "/" + out.length + " 项";
+    t.classList.add("show");
+  }
 }
 if(new URLSearchParams(location.search).has("selftest")){
   window.addEventListener("load", ()=>setTimeout(selftest, 150));
