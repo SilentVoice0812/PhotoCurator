@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 import threading
 import time
 from pathlib import Path
@@ -596,9 +597,14 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         return result.as_dict()
 
     # ---- 静态前端 ----
-    # 项目根目录 = photocurator/server/api.py 的上两级（parents[2]）
+    # 开发环境：项目根目录 = photocurator/server/api.py 的上两级（parents[2]）
+    # 打包环境：PyInstaller 把 web/dist 放在 _MEIPASS/web/dist
     project_root = Path(__file__).resolve().parents[2]
     web_dir = project_root / "web" / "dist"
+    if not web_dir.exists():
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            web_dir = Path(meipass) / "web" / "dist"
     if web_dir.exists():
         app.mount("/assets", StaticFiles(directory=web_dir / "assets"), name="assets")
 
