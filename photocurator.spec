@@ -44,7 +44,7 @@ excludes = [
 ]
 
 a = Analysis(
-    ['photocurator/__main__.py'],
+    ['launcher.py'],
     pathex=['.'],
     binaries=[],
     datas=datas,

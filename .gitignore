@@ -40,9 +40,9 @@ config.local.*
 apikey.txt
 *.key
 
-# 打包产物
-build/
-dist/
+# 打包产物（根目录下所有 build*/dist*/ 变体）
+/build*/
+/dist*/
 *.spec.bak
 # 前端构建产物
 /web/dist/

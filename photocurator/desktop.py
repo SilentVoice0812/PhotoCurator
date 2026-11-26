@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import inspect
 import socket
 import threading
 import time
@@ -67,6 +68,32 @@ class DesktopApp:
             return None
 
 
+def start_webview(webview_module, url: str, api: "DesktopApp", debug: bool = False) -> None:
+    """按 pywebview 版本放置 js_api，兼容 4.x/5.x/6.x。
+
+    pywebview >= 5 把 ``js_api`` 从 ``start()`` 移到了 ``create_window()``；
+    冻结后的 exe 里如果传错位置会直接 TypeError 秒退。
+    """
+    legacy_js_api = "js_api" in inspect.signature(webview_module.start).parameters
+    window_kwargs = dict(
+        width=1440, height=920, min_size=(1080, 680),
+        background_color="#F7F5F0",
+    )
+    if legacy_js_api:
+        window = webview_module.create_window(
+            "PhotoCurator · 影像筛选工作台", url, **window_kwargs
+        )
+    else:
+        window = webview_module.create_window(
+            "PhotoCurator · 影像筛选工作台", url, js_api=api, **window_kwargs
+        )
+    api.set_window(window)
+    if legacy_js_api:
+        webview_module.start(js_api=api, debug=debug)
+    else:
+        webview_module.start(debug=debug)
+
+
 def run(port: int = 8760, debug: bool = False) -> int:
     """启动桌面应用。"""
     try:
@@ -96,14 +123,7 @@ def run(port: int = 8760, debug: bool = False) -> int:
     print(f"PhotoCurator 桌面端启动：{url}", flush=True)
 
     api = DesktopApp()
-    window = webview.create_window(
-        "PhotoCurator · 影像筛选工作台",
-        url,
-        width=1440, height=920, min_size=(1080, 680),
-        background_color="#F7F5F0",
-    )
-    api.set_window(window)
-    webview.start(js_api=api, debug=debug)
+    start_webview(webview, url, api, debug=debug)
 
     server.should_exit = True
     return 0

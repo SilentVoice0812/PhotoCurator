@@ -1,0 +1,47 @@
+"""桌面壳的 pywebview 版本兼容回归测试。"""
+
+from __future__ import annotations
+
+from photocurator.desktop import DesktopApp, start_webview
+
+
+class _FakeWindow:
+    pass
+
+
+class _FakeWebview:
+    def __init__(self) -> None:
+        self.create_kwargs: dict = {}
+        self.start_kwargs: dict = {}
+
+    def create_window(self, title, url, **kwargs):
+        self.create_kwargs = kwargs
+        return _FakeWindow()
+
+
+class _ModernWebview(_FakeWebview):
+    def start(self, debug: bool = False):
+        # 新版签名没有 js_api，传错会像 pywebview 6.2.1 那样 TypeError
+        self.start_kwargs = {"debug": debug}
+
+
+class _LegacyWebview(_FakeWebview):
+    def start(self, js_api=None, debug: bool = False):
+        self.start_kwargs = {"js_api": js_api, "debug": debug}
+
+
+def test_modern_pywebview_uses_create_window_js_api() -> None:
+    fake = _ModernWebview()
+    api = DesktopApp()
+    start_webview(fake, "http://127.0.0.1:8760/", api)
+    assert fake.create_kwargs["js_api"] is api
+    assert fake.start_kwargs == {"debug": False}
+    assert api._window is not None
+
+
+def test_legacy_pywebview_uses_start_js_api() -> None:
+    fake = _LegacyWebview()
+    api = DesktopApp()
+    start_webview(fake, "http://127.0.0.1:8760/", api)
+    assert "js_api" not in fake.create_kwargs
+    assert fake.start_kwargs == {"js_api": api, "debug": False}

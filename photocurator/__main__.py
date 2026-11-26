@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import sys
 
-from .desktop import run
+from photocurator.desktop import run
 
 
 def main() -> int:
