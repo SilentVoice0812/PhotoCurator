@@ -16,18 +16,21 @@ weights/
 .cache/
 
 # 照片与输出（用户数据，绝不入库）
-photos/
-samples/
-like/
-output/
-thumbnails/
+# 注意：只忽略根目录下的用户照片目录，不要误伤 demo/photos（那是可复现的合成素材，
+# 由 demo/make_demo.py 生成）
+/photos/
+/samples/
+/like/
+/output/
+/thumbnails/
 *.db
 *.sqlite
 *.sqlite3
 *.csv
 *.jsonl
 
-# 缩略图缓存
+# 运行时目录（本地数据库、缩略图缓存、模型）
+.pchome/
 thumbs/
 
 # 密钥与本机配置
@@ -35,11 +38,15 @@ thumbs/
 .env.*
 config.local.*
 apikey.txt
+*.key
 
 # 打包产物
 build/
 dist/
 *.spec.bak
+# 前端构建产物
+/web/dist/
+/web/node_modules/
 
 # IDE / OS
 .vscode/

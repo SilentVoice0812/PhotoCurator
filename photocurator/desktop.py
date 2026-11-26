@@ -1,0 +1,113 @@
+"""Windows 桌面壳：pywebview(WebView2) 窗口 + 本地 FastAPI 服务。
+
+**为什么选 pywebview 而不是 Electron**：
+- Windows 10/21H2+ 自带 WebView2 运行时，无需用户额外安装（Electron 要打包 ~150 MB）；
+- 前端复用已构建的 React 产物，后端仍是本地 FastAPI，栈一致；
+- 安装包可用 PyInstaller onedir 压到 ~120 MB（不含模型）。
+
+启动流程：
+1. 在**随机空闲端口**上启动 uvicorn（后台线程）；
+2. 创建 pywebview 窗口加载该地址；
+3. 窗口关闭时停止服务。
+
+用法::
+
+    photocurator-desktop
+"""
+
+from __future__ import annotations
+
+import socket
+import threading
+import time
+from pathlib import Path
+
+import uvicorn
+
+
+def find_free_port(preferred: int = 8760) -> int:
+    """优先用指定端口，被占用则自动找一个空闲端口。"""
+    for port in [preferred, *range(8761, 8800)]:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class DesktopApp:
+    """暴露给前端的 JS API（通过 window.pywebview.api 访问）。"""
+
+    def __init__(self) -> None:
+        self._window = None
+
+    def set_window(self, window) -> None:
+        self._window = window
+
+    def select_folder(self) -> str | None:
+        """打开系统文件夹选择对话框，返回所选路径。"""
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+        except Exception:
+            return None
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            path = filedialog.askdirectory(title="选择照片目录")
+            root.destroy()
+            return path or None
+        except Exception:
+            return None
+
+
+def run(port: int = 8760, debug: bool = False) -> int:
+    """启动桌面应用。"""
+    try:
+        import webview  # type: ignore
+    except Exception:
+        print("未安装 pywebview。请执行：pip install pywebview", flush=True)
+        print("或使用浏览器模式：photocurator serve", flush=True)
+        return 2
+
+    from .server.api import create_app
+
+    actual_port = find_free_port(port)
+    app = create_app()
+    config = uvicorn.Config(app, host="127.0.0.1", port=actual_port, log_level="warning")
+    server = uvicorn.Server(config)
+
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    # 等服务真正起来
+    for _ in range(80):
+        if server.started:
+            break
+        time.sleep(0.05)
+
+    url = f"http://127.0.0.1:{actual_port}/"
+    print(f"PhotoCurator 桌面端启动：{url}", flush=True)
+
+    api = DesktopApp()
+    window = webview.create_window(
+        "PhotoCurator · 影像筛选工作台",
+        url,
+        width=1440, height=920, min_size=(1080, 680),
+        background_color="#F7F5F0",
+    )
+    api.set_window(window)
+    webview.start(js_api=api, debug=debug)
+
+    server.should_exit = True
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(run())

@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "photocurator"
+version = "0.1.0"
+description = "Windows 桌面端照片评分 / 分类 / 点评 / 筛选导出工具"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+license = { text = "MIT" }
+authors = [{ name = "PhotoCurator Dev" }]
+
+# 核心依赖（全部有 Windows wheel，离线可装）
+dependencies = [
+    "numpy>=1.26,<2.3",
+    "pillow>=10.3",
+    "opencv-python-headless>=4.9",
+    "imagehash>=4.3",
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.29",
+    "httpx>=0.27",
+    "pydantic>=2.6",
+    "python-multipart>=0.0.9",
+]
+
+[project.optional-dependencies]
+# RAW / HEIC 解码（可选，缺省时降级为仅支持常见格式）
+raw = ["rawpy>=0.19"]
+heic = ["pillow-heif>=0.16"]
+# 本地模型层（可选，体积大）
+models = [
+    "pyiqa>=0.1.11",
+    "onnxruntime>=1.18",
+    "onnxruntime-directml>=1.18",
+]
+dev = ["pytest>=8.0", "ruff>=0.4", "mypy>=1.10"]
+
+[project.scripts]
+photocurator = "photocurator.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["photocurator*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]

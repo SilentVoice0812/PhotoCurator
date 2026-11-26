@@ -1,0 +1,363 @@
+"""SQLite 持久化层。
+
+职责：
+- 缓存扫描结果（sha256 + mtime + 尺寸 → 路径/EXIF/pHash/缩略图），实现**二次扫描零重复计算**；
+- 缓存各维度评分与大模型点评，缓存 key 含模型版本号，便于升级模型后自动失效；
+- 存储人工覆写（保留/排除/改分类/改星级），优先级高于算法结果。
+
+线程安全：FastAPI 会在线程池里跑扫描，用 ``threading.local`` 为每个线程各持一个连接，
+配合 WAL 模式支持多线程并发读写。
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from collections.abc import Iterable, Iterator
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = 3
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+-- L0：文件元数据缓存
+CREATE TABLE IF NOT EXISTS photos (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    path          TEXT NOT NULL UNIQUE,
+    rel_path      TEXT NOT NULL,
+    source_root   TEXT NOT NULL,
+    size_bytes    INTEGER NOT NULL,
+    mtime         REAL NOT NULL,
+    sha256        TEXT NOT NULL,
+    phash         TEXT,
+    width         INTEGER,
+    height        INTEGER,
+    format        TEXT,
+    taken_at      TEXT,
+    camera        TEXT,
+    iso           INTEGER,
+    aperture      REAL,
+    shutter       TEXT,
+    focal_length  REAL,
+    orientation   INTEGER DEFAULT 1,
+    thumb_path    TEXT,
+    decode_error  TEXT,
+    scanned_at    REAL NOT NULL,
+    UNIQUE (sha256, size_bytes, mtime)
+);
+CREATE INDEX IF NOT EXISTS idx_photos_sha ON photos(sha256);
+CREATE INDEX IF NOT EXISTS idx_photos_root ON photos(source_root);
+
+-- L1/L2：各维度原始分（未经融合）
+CREATE TABLE IF NOT EXISTS scores (
+    photo_id   INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+    metric     TEXT NOT NULL,
+    raw_value  REAL,
+    score_min  REAL,
+    score_max  REAL,
+    lower_better INTEGER DEFAULT 0,
+    version    TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (photo_id, metric, version)
+);
+
+-- L2：分类结果
+CREATE TABLE IF NOT EXISTS classifications (
+    photo_id   INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+    category   TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    rank       INTEGER NOT NULL,
+    version    TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (photo_id, version, category)
+);
+
+-- L4：大模型点评（缓存 key 含 prompt 版本）
+CREATE TABLE IF NOT EXISTS llm_reviews (
+    photo_id     INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+    model        TEXT NOT NULL,
+    prompt_version TEXT NOT NULL,
+    payload      TEXT NOT NULL,
+    raw_response TEXT,
+    prompt_tokens   INTEGER DEFAULT 0,
+    completion_tokens INTEGER DEFAULT 0,
+    created_at   REAL NOT NULL,
+    PRIMARY KEY (photo_id, model, prompt_version)
+);
+
+-- 人工覆写（优先级最高）
+CREATE TABLE IF NOT EXISTS overrides (
+    photo_id   INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
+    decision   TEXT NOT NULL,          -- keep | exclude | unset
+    category   TEXT,
+    total_score REAL,
+    note       TEXT,
+    updated_at REAL NOT NULL
+);
+
+-- L3：融合后的总分与去重分组
+CREATE TABLE IF NOT EXISTS assessments (
+    photo_id   INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
+    total      REAL NOT NULL,
+    dims       TEXT NOT NULL,          -- JSON: {technical, perceptual, composition, aesthetic}
+    category   TEXT,
+    group_id   TEXT,
+    is_group_best INTEGER DEFAULT 0,
+    reasons    TEXT,                   -- JSON 数组：扣分原因
+    template_version TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+-- 连拍/相似分组
+CREATE TABLE IF NOT EXISTS groups (
+    group_id   TEXT PRIMARY KEY,
+    size       INTEGER NOT NULL,
+    kind       TEXT NOT NULL,          -- burst | similar
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS group_members (
+    group_id TEXT NOT NULL REFERENCES groups(group_id) ON DELETE CASCADE,
+    photo_id INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+    distance REAL,
+    PRIMARY KEY (group_id, photo_id)
+);
+"""
+
+
+class Database:
+    """线程安全的 SQLite 封装（每线程一个连接）。"""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._local = threading.local()
+        self._write_lock = threading.RLock()
+        self._init_schema()
+
+    # -- 连接管理 -------------------------------------------------------
+    @property
+    def conn(self) -> sqlite3.Connection:
+        c = getattr(self._local, "conn", None)
+        if c is None:
+            c = sqlite3.connect(self.path, timeout=30.0)
+            c.row_factory = sqlite3.Row
+            c.execute("PRAGMA journal_mode=WAL")
+            c.execute("PRAGMA synchronous=NORMAL")
+            c.execute("PRAGMA foreign_keys=ON")
+            c.execute("PRAGMA busy_timeout=30000")
+            self._local.conn = c
+        return c
+
+    def close(self) -> None:
+        c = getattr(self._local, "conn", None)
+        if c is not None:
+            try:
+                # WAL 模式下必须先 checkpoint 再关闭，否则 -wal / -shm 文件
+                # 会继续持有文件句柄，导致 Windows 上无法删除数据库文件。
+                c.commit()
+                c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+            try:
+                c.close()
+            except sqlite3.Error:
+                pass
+            self._local.conn = None
+
+    def __enter__(self) -> "Database":
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:  # pragma: no cover - 解释器退出时兜底
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def _init_schema(self) -> None:
+        with self._write_lock:
+            self.conn.executescript(_SCHEMA)
+            self.conn.execute(
+                "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (str(SCHEMA_VERSION),),
+            )
+            self.conn.commit()
+
+    # -- 通用辅助 -------------------------------------------------------
+    def execute(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
+        with self._write_lock:
+            cur = self.conn.execute(sql, tuple(params))
+            self.conn.commit()
+            return cur
+
+    def executemany(self, sql: str, seq: Iterable[Iterable[Any]]) -> None:
+        with self._write_lock:
+            self.conn.executemany(sql, [tuple(r) for r in seq])
+            self.conn.commit()
+
+    def query(self, sql: str, params: Iterable[Any] = ()) -> list[sqlite3.Row]:
+        return list(self.conn.execute(sql, tuple(params)).fetchall())
+
+    def query_one(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Row | None:
+        return self.conn.execute(sql, tuple(params)).fetchone()
+
+    def scalar(self, sql: str, params: Iterable[Any] = ()) -> Any:
+        row = self.query_one(sql, params)
+        return row[0] if row is not None else None
+
+    def iter(self, sql: str, params: Iterable[Any] = ()) -> Iterator[sqlite3.Row]:
+        cur = self.conn.execute(sql, tuple(params))
+        while True:
+            rows = cur.fetchmany(200)
+            if not rows:
+                break
+            yield from rows
+
+    # -- 业务方法 -------------------------------------------------------
+    def upsert_photo(self, rec: dict[str, Any]) -> int:
+        """写入/更新一条照片记录，返回 photo_id。"""
+        cols = [
+            "path", "rel_path", "source_root", "size_bytes", "mtime", "sha256",
+            "phash", "width", "height", "format", "taken_at", "camera", "iso",
+            "aperture", "shutter", "focal_length", "orientation", "thumb_path",
+            "decode_error", "scanned_at",
+        ]
+        data = {c: rec.get(c) for c in cols}
+        # scanned_at 为入库时间戳，调用方不必关心
+        if data.get("scanned_at") is None:
+            data["scanned_at"] = time.time()
+        placeholders = ", ".join(f":{c}" for c in cols)
+        updates = ", ".join(f"{c}=excluded.{c}" for c in cols if c not in ("path",))
+        with self._write_lock:
+            cur = self.conn.execute(
+                f"INSERT INTO photos ({', '.join(cols)}) VALUES ({placeholders}) "
+                f"ON CONFLICT(path) DO UPDATE SET {updates}",
+                data,
+            )
+            self.conn.commit()
+            if cur.lastrowid:
+                row = self.conn.execute("SELECT id FROM photos WHERE path=?", (rec["path"],)).fetchone()
+                return int(row["id"])
+        return int(cur.lastrowid or 0)
+
+    def set_score(
+        self, photo_id: int, metric: str, raw: float | None,
+        score_min: float | None = None, score_max: float | None = None,
+        lower_better: bool = False, version: str = "v1",
+    ) -> None:
+        self.execute(
+            "INSERT INTO scores(photo_id, metric, raw_value, score_min, score_max, lower_better, version, created_at) "
+            "VALUES(?,?,?,?,?,?,?,strftime('%s','now')) "
+            "ON CONFLICT(photo_id, metric, version) DO UPDATE SET "
+            "raw_value=excluded.raw_value, score_min=excluded.score_min, "
+            "score_max=excluded.score_max, lower_better=excluded.lower_better, "
+            "created_at=excluded.created_at",
+            (photo_id, metric, raw, score_min, score_max, int(lower_better), version),
+        )
+
+    def get_scores(self, photo_id: int, version: str | None = None) -> dict[str, sqlite3.Row]:
+        if version:
+            rows = self.query("SELECT * FROM scores WHERE photo_id=? AND version=?", (photo_id, version))
+        else:
+            rows = self.query("SELECT * FROM scores WHERE photo_id=?", (photo_id,))
+        return {r["metric"]: r for r in rows}
+
+    def set_classification(
+        self, photo_id: int, categories: list[tuple[str, float]], version: str = "v1"
+    ) -> None:
+        with self._write_lock:
+            self.conn.execute(
+                "DELETE FROM classifications WHERE photo_id=? AND version=?", (photo_id, version)
+            )
+            self.conn.executemany(
+                "INSERT INTO classifications(photo_id, category, confidence, rank, version, created_at) "
+                "VALUES(?,?,?,?,?,strftime('%s','now'))",
+                [(photo_id, c, conf, i, version) for i, (c, conf) in enumerate(categories)],
+            )
+            self.conn.commit()
+
+    def get_classification(self, photo_id: int, version: str | None = None) -> list[sqlite3.Row]:
+        if version:
+            return self.query(
+                "SELECT * FROM classifications WHERE photo_id=? AND version=? ORDER BY rank",
+                (photo_id, version),
+            )
+        return self.query(
+            "SELECT * FROM classifications WHERE photo_id=? ORDER BY rank, version DESC", (photo_id,)
+        )
+
+    def set_override(self, photo_id: int, decision: str = "unset", category: str | None = None,
+                     total_score: float | None = None, note: str | None = None) -> None:
+        self.execute(
+            "INSERT INTO overrides(photo_id, decision, category, total_score, note, updated_at) "
+            "VALUES(?,?,?,?,?,strftime('%s','now')) "
+            "ON CONFLICT(photo_id) DO UPDATE SET decision=excluded.decision, "
+            "category=excluded.category, total_score=excluded.total_score, "
+            "note=excluded.note, updated_at=excluded.updated_at",
+            (photo_id, decision, category, total_score, note),
+        )
+
+    def get_override(self, photo_id: int) -> sqlite3.Row | None:
+        return self.query_one("SELECT * FROM overrides WHERE photo_id=?", (photo_id,))
+
+    def set_assessment(self, photo_id: int, total: float, dims: dict[str, float],
+                       category: str | None, group_id: str | None, is_group_best: bool,
+                       reasons: list[str], template_version: str) -> None:
+        self.execute(
+            "INSERT INTO assessments(photo_id, total, dims, category, group_id, is_group_best, "
+            "reasons, template_version, updated_at) VALUES(?,?,?,?,?,?,?,?,strftime('%s','now')) "
+            "ON CONFLICT(photo_id) DO UPDATE SET total=excluded.total, dims=excluded.dims, "
+            "category=excluded.category, group_id=excluded.group_id, "
+            "is_group_best=excluded.is_group_best, reasons=excluded.reasons, "
+            "template_version=excluded.template_version, updated_at=excluded.updated_at",
+            (photo_id, total, json.dumps(dims, ensure_ascii=False), category, group_id,
+             int(is_group_best), json.dumps(reasons, ensure_ascii=False), template_version),
+        )
+
+    def get_assessments(self) -> dict[int, sqlite3.Row]:
+        return {r["photo_id"]: r for r in self.query("SELECT * FROM assessments")}
+
+    def get_llm_review(self, photo_id: int, model: str, prompt_version: str) -> sqlite3.Row | None:
+        return self.query_one(
+            "SELECT * FROM llm_reviews WHERE photo_id=? AND model=? AND prompt_version=?",
+            (photo_id, model, prompt_version),
+        )
+
+    def set_llm_review(self, photo_id: int, model: str, prompt_version: str, payload: dict[str, Any],
+                       raw_response: str | None, prompt_tokens: int, completion_tokens: int) -> None:
+        self.execute(
+            "INSERT INTO llm_reviews(photo_id, model, prompt_version, payload, raw_response, "
+            "prompt_tokens, completion_tokens, created_at) "
+            "VALUES(?,?,?,?,?,?,?,strftime('%s','now')) "
+            "ON CONFLICT(photo_id, model, prompt_version) DO UPDATE SET payload=excluded.payload, "
+            "raw_response=excluded.raw_response, prompt_tokens=excluded.prompt_tokens, "
+            "completion_tokens=excluded.completion_tokens, created_at=excluded.created_at",
+            (photo_id, model, prompt_version, json.dumps(payload, ensure_ascii=False),
+             raw_response, prompt_tokens, completion_tokens),
+        )
+
+    def llm_token_totals(self) -> tuple[int, int]:
+        row = self.query_one(
+            "SELECT COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0) FROM llm_reviews"
+        )
+        return (int(row[0]), int(row[1])) if row else (0, 0)
+
+    def stats(self) -> dict[str, int]:
+        return {
+            "photos": int(self.scalar("SELECT COUNT(*) FROM photos") or 0),
+            "scored": int(self.scalar("SELECT COUNT(DISTINCT photo_id) FROM scores") or 0),
+            "classified": int(self.scalar("SELECT COUNT(DISTINCT photo_id) FROM classifications") or 0),
+            "llm_reviews": int(self.scalar("SELECT COUNT(*) FROM llm_reviews") or 0),
+            "groups": int(self.scalar("SELECT COUNT(*) FROM groups") or 0),
+        }

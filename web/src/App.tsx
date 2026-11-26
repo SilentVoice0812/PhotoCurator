@@ -1,0 +1,840 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  api, AppConfig, ExportPlanResponse, JobState, PhotoBrief, PhotoDetail, StatusResponse,
+} from './lib/api'
+import './styles.css'
+
+const STEPS = [
+  { no: '01', key: 'setup', title: '源与目标', desc: '选择路径与输出方式' },
+  { no: '02', key: 'scan', title: '扫描分类', desc: '递归扫描与题材识别' },
+  { no: '03', key: 'score', title: '本地评分', desc: '四维打分与连拍去重' },
+  { no: '04', key: 'review', title: '大模型点评', desc: '语义复核与后期建议' },
+  { no: '05', key: 'export', title: '筛选导出', desc: '阈值筛选与安全落盘' },
+] as const
+
+type StepKey = typeof STEPS[number]['key']
+
+const DIM_KEYS = ['technical', 'perceptual', 'composition', 'aesthetic'] as const
+
+export default function App() {
+  const [theme, setTheme] = useState<'light' | 'dark'>('light')
+  const [step, setStep] = useState<StepKey>('setup')
+  const [cfg, setCfg] = useState<AppConfig | null>(null)
+  const [status, setStatus] = useState<StatusResponse | null>(null)
+  const [photos, setPhotos] = useState<PhotoBrief[]>([])
+  const [photoTotal, setPhotoTotal] = useState(0)
+  const [detail, setDetail] = useState<PhotoDetail | null>(null)
+  const [selected, setSelected] = useState<Set<number>>(new Set())
+  const [excluded, setExcluded] = useState<Set<number>>(new Set())
+  const [filterCat, setFilterCat] = useState<string>('')
+  const [minScore, setMinScore] = useState(0)
+  const [threshold, setThreshold] = useState(70)
+  const [job, setJob] = useState<JobState>({ running: false, stage: '', done: 0, total: 0, detail: '' })
+  const [toast, setToast] = useState<{ text: string; kind?: 'ok' | 'error' } | null>(null)
+  const [showExport, setShowExport] = useState(false)
+  const [showLlm, setShowLlm] = useState(false)
+  const [showSpec, setShowSpec] = useState(false)
+  const [plan, setPlan] = useState<ExportPlanResponse | null>(null)
+  const [busy, setBusy] = useState(false)
+  const toastTimer = useRef<number | null>(null)
+
+  const notify = useCallback((text: string, kind: 'ok' | 'error' = 'ok') => {
+    setToast({ text, kind })
+    if (toastTimer.current) window.clearTimeout(toastTimer.current)
+    toastTimer.current = window.setTimeout(() => setToast(null), 4200)
+  }, [])
+
+  // 主题
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme
+  }, [theme])
+
+  // 初始加载配置
+  useEffect(() => {
+    api.getConfig().then(setCfg).catch((e) => notify(String(e), 'error'))
+  }, [notify])
+
+  // 进度轮询
+  useEffect(() => {
+    const t = window.setInterval(() => {
+      api.getProgress().then(setJob).catch(() => {})
+    }, 900)
+    return () => window.clearInterval(t)
+  }, [])
+
+  // 任务完成后刷新状态
+  useEffect(() => {
+    if (job.running) return
+    api.getStatus().then(setStatus).catch(() => {})
+  }, [job.running, job.stage])
+
+  // 拉取照片列表
+  const refreshPhotos = useCallback(async () => {
+    try {
+      const r = await api.listPhotos({
+        limit: 300,
+        category: filterCat || undefined,
+        min_score: minScore > 0 ? minScore : undefined,
+      })
+      setPhotos(r.items)
+      setPhotoTotal(r.total)
+    } catch (e) {
+      notify(String(e), 'error')
+    }
+  }, [filterCat, minScore, notify])
+
+  useEffect(() => { refreshPhotos() }, [refreshPhotos])
+
+  // 选中照片后加载详情
+  useEffect(() => {
+    const first = selected.values().next().value as number | undefined
+    if (first == null) { setDetail(null); return }
+    api.getPhoto(first).then(setDetail).catch(() => setDetail(null))
+  }, [selected])
+
+  // 手动覆写后刷新
+  const reloadDetail = useCallback(async () => {
+    const first = selected.values().next().value as number | undefined
+    if (first == null) return
+    const d = await api.getPhoto(first)
+    setDetail(d)
+    refreshPhotos()
+  }, [selected, refreshPhotos])
+
+  const toggleSelect = (id: number) => {
+    setSelected((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const toggleExclude = async (id: number) => {
+    const isExcluded = excluded.has(id)
+    const next = new Set(excluded)
+    if (isExcluded) next.delete(id)
+    else next.add(id)
+    setExcluded(next)
+    try {
+      await api.setOverride({ photo_id: id, decision: isExcluded ? 'unset' : 'exclude' })
+      refreshPhotos()
+    } catch (e) {
+      notify(String(e), 'error')
+    }
+  }
+
+  const startScan = async () => {
+    try {
+      setBusy(true)
+      await api.setConfig({
+        source_dir: cfg?.source_dir,
+        target_dir: cfg?.target_dir,
+        copy_mode: cfg?.copy_mode,
+        use_llm: cfg?.use_llm,
+        llm_base_url: cfg?.llm_base_url,
+        llm_model: cfg?.llm_model,
+        llm_api_key: (cfg as any)?.llm_api_key,
+        llm_top_n: cfg?.llm_top_n,
+      })
+      await api.scan({ source_dir: cfg?.source_dir })
+      setStep('score')
+      notify('扫描已启动')
+    } catch (e) {
+      notify(String(e), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const runReview = async () => {
+    try {
+      setBusy(true)
+      await api.review({ detail: 'low' })
+      notify('大模型点评已启动')
+      setStep('review')
+    } catch (e) {
+      notify(String(e), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const openExport = async () => {
+    try {
+      const p = await api.exportPlan({
+        target_dir: cfg?.target_dir || undefined,
+        mode: cfg?.copy_mode,
+        min_score: threshold,
+        selected_ids: selected.size ? Array.from(selected) : undefined,
+        keep_only_best_in_group: selected.size === 0,
+      })
+      setPlan(p)
+      setShowExport(true)
+    } catch (e) {
+      notify(String(e), 'error')
+    }
+  }
+
+  const doExport = async () => {
+    if (!plan) return
+    try {
+      setBusy(true)
+      const r = await api.exportRun({
+        target_dir: plan.target_dir!,
+        mode: plan.mode,
+        min_score: threshold,
+        selected_ids: selected.size ? Array.from(selected) : undefined,
+        keep_only_best_in_group: selected.size === 0,
+      })
+      notify(`导出完成：${r.copied + r.moved} 张${r.failed ? `，${r.failed} 失败` : ''}`)
+      setShowExport(false)
+    } catch (e) {
+      notify(String(e), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const currentTemplate = useMemo(() => {
+    if (!cfg || !detail?.category) return null
+    return cfg.templates[detail.category] || null
+  }, [cfg, detail])
+
+  const catCounts = useMemo(() => {
+    const m: Record<string, number> = {}
+    photos.forEach((p) => { if (p.category) m[p.category] = (m[p.category] || 0) + 1 })
+    return m
+  }, [photos])
+
+  const progressPct = job.total ? Math.round((job.done / job.total) * 100) : 0
+
+  return (
+    <div className="app">
+      {/* ============ app bar ============ */}
+      <header className="appbar">
+        <div className="brand">
+          <span className="brand-mark" />
+          <span className="brand-name">PhotoCurator</span>
+          <span className="brand-sub">影像筛选工作台</span>
+        </div>
+        <div className="appbar-div" />
+        <div className="batch">
+          {status?.source_root ? (
+            <>批次 <b>{status.source_root.split(/[\\/]/).slice(-1)[0]}</b> · {status.db.photos} 张</>
+          ) : (
+            '未选择源目录'
+          )}
+        </div>
+        <div className="appbar-actions">
+          <button className="icon-btn" onClick={() => setShowSpec(true)} title="设计规范">规范</button>
+          <button
+            className="icon-btn"
+            aria-pressed={theme === 'dark'}
+            onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}
+            title="切换主题"
+          >
+            {theme === 'light' ? '暗' : '亮'}
+          </button>
+        </div>
+      </header>
+
+      <div className="workspace">
+        {/* ============ rail ============ */}
+        <nav className="rail">
+          <div className="rail-title">工作流</div>
+          {STEPS.map((s) => (
+            <button
+              key={s.key}
+              className="step"
+              aria-current={step === s.key ? 'step' : undefined}
+              onClick={() => setStep(s.key)}
+            >
+              <span className="step-no">{s.no}</span>
+              <span className="step-title">{s.title}</span>
+              <span className="step-desc">{s.desc}</span>
+            </button>
+          ))}
+          <div className="rail-note">
+            <strong>运行状态</strong><br />
+            模型层 {status?.model_status.available ? '已启用' : '未启用'}<br />
+            分类器 {status?.classifier_status.clip_available ? 'CLIP' : '启发式'}<br />
+            已点评 {status?.db.llm_reviews ?? 0} 张
+          </div>
+        </nav>
+
+        {/* ============ stage ============ */}
+        <main className="stage">
+          {/* --- 01 源与目标 --- */}
+          <section className="section" id="setup">
+            <div className="sec-head">
+              <span className="sec-kicker">01</span>
+              <h2 className="sec-title">源与目标</h2>
+              <span className="sec-note">默认输出到源目录下的 like/</span>
+            </div>
+            <p className="hint">
+              选择待筛选的照片目录与输出位置。<strong>移动</strong>模式会把原图移入系统回收站（可还原），
+              默认为<strong>复制</strong>，原图保持不动。
+            </p>
+            <div className="setup-grid">
+              <div>
+                <label className="field-label" htmlFor="src">源目录</label>
+                <div className="path-row">
+                  <input
+                    id="src" className="path-input" value={cfg?.source_dir || ''}
+                    placeholder="D:\Photos\2026"
+                    onChange={(e) => setCfg((c) => c ? { ...c, source_dir: e.target.value } : c)}
+                  />
+                  <button className="btn btn-sm" onClick={async () => {
+                    const p = await pickFolder()
+                    if (p) setCfg((c) => c ? { ...c, source_dir: p } : c)
+                  }}>浏览</button>
+                </div>
+              </div>
+              <div>
+                <label className="field-label" htmlFor="dst">目标目录</label>
+                <div className="path-row">
+                  <input
+                    id="dst" className="path-input"
+                    value={cfg?.target_dir || cfg?.default_target_dir || ''}
+                    onChange={(e) => setCfg((c) => c ? { ...c, target_dir: e.target.value } : c)}
+                  />
+                  <button className="btn btn-sm" onClick={async () => {
+                    const p = await pickFolder()
+                    if (p) setCfg((c) => c ? { ...c, target_dir: p } : c)
+                  }}>浏览</button>
+                </div>
+              </div>
+              <div>
+                <span className="field-label">输出方式</span>
+                <div className="segment">
+                  <button
+                    aria-pressed={cfg?.copy_mode === 'copy'}
+                    onClick={() => setCfg((c) => c ? { ...c, copy_mode: 'copy' } : c)}
+                  >复制</button>
+                  <button
+                    aria-pressed={cfg?.copy_mode === 'move'}
+                    onClick={() => setCfg((c) => c ? { ...c, copy_mode: 'move' } : c)}
+                  >移动</button>
+                </div>
+              </div>
+              <div>
+                <span className="field-label">大模型</span>
+                <label className="switch-wrap">
+                  <span className="switch">
+                    <input
+                      type="checkbox" checked={!!cfg?.use_llm}
+                      onChange={(e) => setCfg((c) => c ? { ...c, use_llm: e.target.checked } : c)}
+                    />
+                    <span />
+                  </span>
+                  使用大模型做语义点评
+                  {cfg?.llm_has_key ? '（已配置 Key）' : '（未配置 Key）'}
+                </label>
+              </div>
+            </div>
+
+            {cfg?.copy_mode === 'move' && (
+              <div className="warn-strip">
+                <span>⚠</span>
+                <div><b>移动模式不可逆。</b>原图在复制校验通过后被移入 Windows 回收站，
+                可从回收站还原，但清空回收站后无法恢复。建议先用复制模式筛选。</div>
+              </div>
+            )}
+
+            <div className="control-row" style={{ marginTop: 24 }}>
+              <button className="btn btn-primary" onClick={startScan} disabled={busy || !cfg?.source_dir}>
+                开始扫描
+              </button>
+              <button className="btn" onClick={() => setShowLlm(true)}>大模型设置</button>
+              <button className="btn btn-quiet" onClick={async () => {
+                try {
+                  const h = await api.llmHealth()
+                  notify(h.ok ? `端点可用：${h.models?.slice(0, 3).join(', ')}` : `端点异常：${h.error}`, h.ok ? 'ok' : 'error')
+                } catch (e) { notify(String(e), 'error') }
+              }}>检测端点</button>
+            </div>
+          </section>
+
+          {/* --- 02/03 评分与筛选 --- */}
+          <section className="section" id="score">
+            <div className="sec-head">
+              <span className="sec-kicker">02 · 03</span>
+              <h2 className="sec-title">扫描 · 评分 · 筛选</h2>
+              <span className="sec-note">{photoTotal} 张已评分</span>
+            </div>
+
+            {job.running && (
+              <div className="progress-line">
+                <div className="progress"><i style={{ width: `${progressPct}%` }} /></div>
+                <span className="progress-txt">
+                  {job.stage} {job.done}/{job.total} {progressPct}%
+                </span>
+                <button className="btn btn-sm" onClick={() => api.stop()}>中止</button>
+              </div>
+            )}
+
+            <div className="control-row" style={{ margin: '16px 0' }}>
+              <div className="chips">
+                <button className="chip" aria-pressed={filterCat === ''} onClick={() => setFilterCat('')}>
+                  全部<span className="chip-count">{photoTotal}</span>
+                </button>
+                {Object.entries(cfg?.categories || {}).map(([k, label]) => (
+                  <button
+                    key={k} className="chip" aria-pressed={filterCat === k}
+                    onClick={() => setFilterCat(filterCat === k ? '' : k)}
+                  >
+                    {label}<span className="chip-count">{catCounts[k] || 0}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="control-row" style={{ marginBottom: 16 }}>
+              <label className="field-label" style={{ margin: 0 }}>最低分</label>
+              <input
+                type="range" min={0} max={100} value={minScore}
+                onChange={(e) => setMinScore(Number(e.target.value))}
+                style={{ width: 160 }}
+              />
+              <span className="progress-txt">{minScore}</span>
+              {minScore > 0 && (
+                <button className="btn btn-sm btn-quiet" onClick={() => setMinScore(0)}>清除</button>
+              )}
+            </div>
+
+            {photos.length === 0 ? (
+              <div className="empty">尚无照片。请在第 01 步选择源目录并点击「开始扫描」。</div>
+            ) : (
+              <div className="photo-grid">
+                {photos.map((p) => (
+                  <article
+                    key={p.id}
+                    className="photo"
+                    data-selected={selected.has(p.id)}
+                    data-excluded={excluded.has(p.id)}
+                    onClick={() => toggleSelect(p.id)}
+                    onContextMenu={(e) => { e.preventDefault(); toggleExclude(p.id) }}
+                  >
+                    <div className="photo-frame">
+                      <img src={p.thumb_url} alt={p.name} loading="lazy" />
+                      <span className="photo-check">{selected.has(p.id) ? '✓' : ''}</span>
+                      {p.group_size > 1 && (
+                        <span className="group-flag">
+                          {p.is_group_best ? '最优' : '连拍'} · {p.group_size}
+                        </span>
+                      )}
+                      <span className="photo-score">{p.total != null ? Math.round(p.total) : '—'}</span>
+                    </div>
+                    <div className="photo-meta">
+                      <div className="photo-name" title={p.rel_path}>{p.name}</div>
+                      <div className="photo-sub">
+                        {p.category && (
+                          <span className={`badge${p.is_group_best === 0 ? '' : ' badge-accent'}`}>
+                            {cfg?.categories[p.category] || p.category}
+                          </span>
+                        )}
+                        {p.width && <span>{p.width}×{p.height}</span>}
+                      </div>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {/* --- 04 大模型 --- */}
+          <section className="section" id="review">
+            <div className="sec-head">
+              <span className="sec-kicker">04</span>
+              <h2 className="sec-title">大模型点评</h2>
+              <span className="sec-note">
+                {status ? `${status.cost.total_tokens} tokens · ¥${status.cost.estimated_cost.toFixed(4)}` : ''}
+              </span>
+            </div>
+            <p className="hint">
+              大模型只处理 <strong>Top-N 候选 + 阈值边界</strong>，不跑全量，
+              以控制成本与耗时。离线时自动降级为「仅本地评分 + 模板化建议」。
+            </p>
+            <div className="control-row">
+              <button className="btn btn-primary" onClick={runReview} disabled={busy || !cfg?.llm_has_key}>
+                点评候选集
+              </button>
+              <label className="field-label" style={{ margin: 0 }}>Top-N</label>
+              <input
+                className="path-input" style={{ width: 70, height: 32 }}
+                type="number" min={1} max={200} value={cfg?.llm_top_n ?? 30}
+                onChange={(e) => setCfg((c) => c ? { ...c, llm_top_n: Number(e.target.value) } : c)}
+              />
+              {!cfg?.llm_has_key && <span style={{ fontSize: 12, color: 'var(--text-3)' }}>请先配置 API Key</span>}
+            </div>
+          </section>
+
+          {/* --- 05 导出 --- */}
+          <section className="section" id="export">
+            <div className="sec-head">
+              <span className="sec-kicker">05</span>
+              <h2 className="sec-title">筛选导出</h2>
+              <span className="sec-note">先 dry-run 预览，再执行</span>
+            </div>
+            <div className="control-row">
+              <label className="field-label" style={{ margin: 0 }}>入选阈值</label>
+              <input
+                type="range" min={0} max={100} value={threshold}
+                onChange={(e) => setThreshold(Number(e.target.value))}
+                style={{ width: 180 }}
+              />
+              <span className="progress-txt">{threshold} 分</span>
+              <button className="btn btn-primary" onClick={openExport} style={{ marginLeft: 'auto' }}>
+                预览导出清单
+              </button>
+            </div>
+            <p className="hint" style={{ marginTop: 12 }}>
+              已手动选中 <strong>{selected.size}</strong> 张；
+              未选中时导出全部达到阈值的照片。连拍组默认只导出组内最优的一张。
+            </p>
+          </section>
+        </main>
+
+        {/* ============ inspector ============ */}
+        <aside className="inspector">
+          {!detail ? (
+            <div className="empty">
+              选中左侧任意照片<br />查看四维明细、扣分原因与后期建议
+            </div>
+          ) : (
+            <>
+              <div className="insp-preview">
+                <img src={`/api/preview/${detail.id}`} alt={detail.rel_path} />
+              </div>
+              <div className="insp-head">
+                <div className="insp-title">{detail.rel_path.split(/[\\/]/).pop()}</div>
+                <div className="insp-sub">
+                  {detail.width}×{detail.height} · {detail.format?.toUpperCase()}
+                  {detail.exif.camera ? ` · ${detail.exif.camera}` : ''}
+                  {detail.exif.focal_length ? ` · ${detail.exif.focal_length}mm` : ''}
+                </div>
+              </div>
+
+              <div className="insp-section">
+                <div className="insp-label">总分</div>
+                <div className="total-score">
+                  <span className="total-num">{detail.total != null ? Math.round(detail.total) : '—'}</span>
+                  <span className="total-den">/ 100</span>
+                  {detail.category && (
+                    <span className="badge badge-accent" style={{ marginLeft: 'auto' }}>
+                      {cfg?.categories[detail.category] || detail.category}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="insp-section">
+                <div className="insp-label">四维明细</div>
+                <div className="dims">
+                  {DIM_KEYS.map((k) => {
+                    const v = detail.dims[k] ?? 0
+                    return (
+                      <div className="dim-row" key={k}>
+                        <span className="dim-name">{cfg?.dimensions[k] || k}</span>
+                        <span className="dim-bar"><i style={{ width: `${Math.round(v * 100)}%` }} /></span>
+                        <span className="dim-val">{Math.round(v * 100)}</span>
+                      </div>
+                    )
+                  })}
+                </div>
+                {currentTemplate && (
+                  <div className="weights" style={{ marginTop: 16, gridTemplateColumns: 'repeat(2,1fr)', gap: 12 }}>
+                    {DIM_KEYS.map((k) => (
+                      <div key={k}>
+                        <div style={{ fontSize: 11, color: 'var(--text-3)' }}>{cfg?.dimensions[k]}</div>
+                        <div className="weight-val" style={{ fontSize: 18 }}>
+                          {Math.round((currentTemplate.weights[k] || 0) * 100)}<small>%</small>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {detail.reasons.length > 0 && (
+                <div className="insp-section">
+                  <div className="insp-label">扣分原因</div>
+                  <ul className="reasons">
+                    {detail.reasons.map((r, i) => <li key={i}>{r}</li>)}
+                  </ul>
+                </div>
+              )}
+
+              {detail.llm_review && (
+                <div className="insp-section">
+                  <div className="insp-label">AI 点评</div>
+                  <div className="comment">{detail.llm_review.comment}</div>
+                  {detail.llm_review.issues && detail.llm_review.issues.length > 0 && (
+                    <ul className="reasons" style={{ marginTop: 10 }}>
+                      {detail.llm_review.issues.map((r, i) => <li key={i}>{r}</li>)}
+                    </ul>
+                  )}
+                  <div className="insp-sub" style={{ marginTop: 10 }}>
+                    tokens {detail.llm_tokens.prompt}↑ {detail.llm_tokens.completion}↓
+                  </div>
+                </div>
+              )}
+
+              <div className="insp-section">
+                <div className="insp-label">后期建议</div>
+                {detail.suggestions.length === 0 && !detail.llm_review ? (
+                  <div style={{ fontSize: 12, color: 'var(--text-3)' }}>暂无建议</div>
+                ) : (
+                  <div className="suggest">
+                    {(detail.llm_review?.post_process || []).map((s, i) => (
+                      <div className="suggest-item" key={`llm-${i}`}>
+                        <div className="suggest-param">{s.tool} · {s.param}</div>
+                        <div className="suggest-value">{s.value}</div>
+                      </div>
+                    ))}
+                    {detail.suggestions.map((s, i) => (
+                      <div className="suggest-item" key={`local-${i}`}>
+                        <div className="suggest-param">本地规则 · {s.param}</div>
+                        <div className="suggest-value">{s.value}</div>
+                        <div className="suggest-reason">{s.reason}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="insp-section">
+                <div className="insp-label">人工覆写</div>
+                <div className="override-row">
+                  <select
+                    className="select" value={detail.decision || 'unset'}
+                    onChange={async (e) => {
+                      await api.setOverride({ photo_id: detail.id, decision: e.target.value })
+                      reloadDetail()
+                    }}
+                  >
+                    <option value="unset">未指定</option>
+                    <option value="keep">强制保留</option>
+                    <option value="exclude">强制排除</option>
+                  </select>
+                  <select
+                    className="select" value={detail.category || ''}
+                    onChange={async (e) => {
+                      await api.setOverride({
+                        photo_id: detail.id, decision: detail.decision || 'unset',
+                        category: e.target.value || undefined,
+                      })
+                      reloadDetail()
+                    }}
+                  >
+                    <option value="">保持原判类别</option>
+                    {Object.entries(cfg?.categories || {}).map(([k, v]) => (
+                      <option key={k} value={k}>{v}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            </>
+          )}
+        </aside>
+      </div>
+
+      {/* ============ status bar ============ */}
+      <footer className="statusbar">
+        <div className="status-item">照片 <b>{status?.db.photos ?? 0}</b></div>
+        <div className="status-sep" />
+        <div className="status-item">已评分 <b>{status?.db.scored ?? 0}</b></div>
+        <div className="status-sep" />
+        <div className="status-item">已分类 <b>{status?.db.classified ?? 0}</b></div>
+        <div className="status-sep" />
+        <div className="status-item">相似组 <b>{status?.db.groups ?? 0}</b></div>
+        <div className="status-sep" />
+        <div className="status-item">已点评 <b>{status?.db.llm_reviews ?? 0}</b></div>
+        <div className="status-right">
+          <div className="status-item">已选 <b>{selected.size}</b></div>
+          <div className="status-item">排除 <b>{excluded.size}</b></div>
+        </div>
+      </footer>
+
+      {/* ============ 导出弹窗 ============ */}
+      {showExport && plan && (
+        <div className="modal-backdrop" onClick={() => setShowExport(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <span className="modal-title">导出清单预览</span>
+              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowExport(false)}>✕</button>
+            </div>
+            <div className="modal-body">
+              <p className="hint">
+                目标 <strong>{plan.target_dir}</strong> · 方式 <strong>{plan.mode === 'move' ? '移动（原图入回收站）' : '复制'}</strong>
+                {' '}· 共 <strong>{plan.count}</strong> 张 · {plan.total_size_mb} MB
+              </p>
+              {plan.conflicts.length > 0 && (
+                <div className="warn-strip" style={{ marginTop: 0, marginBottom: 16 }}>
+                  <span>⚠</span>
+                  <div><b>{plan.conflicts.length} 个同名文件</b>将被自动加后缀保存，不会覆盖已有文件。</div>
+                </div>
+              )}
+              <table className="table">
+                <thead><tr><th>文件</th><th>类别</th><th style={{ textAlign: 'right' }}>总分</th></tr></thead>
+                <tbody>
+                  {plan.items.slice(0, 60).map((it) => (
+                    <tr key={it.photo_id}>
+                      <td>{it.rel_path}</td>
+                      <td>{cfg?.categories[it.category || ''] || it.category || '—'}</td>
+                      <td className="num">{Math.round(it.total)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {plan.items.length > 60 && (
+                <div style={{ marginTop: 12, fontSize: 12, color: 'var(--text-3)' }}>
+                  其余 {plan.items.length - 60} 张省略
+                </div>
+              )}
+            </div>
+            <div className="modal-foot">
+              <button className="btn" onClick={() => setShowExport(false)}>取消</button>
+              <button className="btn btn-primary" onClick={doExport} disabled={busy || plan.count === 0}>
+                执行导出（{plan.count} 张）
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ============ 大模型设置弹窗 ============ */}
+      {showLlm && cfg && (
+        <div className="modal-backdrop" onClick={() => setShowLlm(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <span className="modal-title">大模型设置</span>
+              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowLlm(false)}>✕</button>
+            </div>
+            <div className="modal-body">
+              <div style={{ marginBottom: 20 }}>
+                <label className="field-label">服务商预设</label>
+                <select
+                  className="select" style={{ width: '100%', height: 38 }}
+                  value=""
+                  onChange={(e) => {
+                    const p = cfg.presets.find((x) => x.base_url === e.target.value)
+                    if (p) setCfg((c) => c ? { ...c, llm_base_url: p.base_url, llm_model: p.model } : c)
+                  }}
+                >
+                  <option value="">选择预设…</option>
+                  {cfg.presets.map((p) => (
+                    <option key={p.base_url} value={p.base_url}>{p.label} — {p.model}</option>
+                  ))}
+                </select>
+              </div>
+              <div style={{ marginBottom: 16 }}>
+                <label className="field-label">Base URL</label>
+                <input
+                  className="path-input" style={{ width: '100%' }} value={cfg.llm_base_url}
+                  onChange={(e) => setCfg((c) => c ? { ...c, llm_base_url: e.target.value } : c)}
+                />
+              </div>
+              <div style={{ marginBottom: 16 }}>
+                <label className="field-label">模型</label>
+                <input
+                  className="path-input" style={{ width: '100%' }} value={cfg.llm_model}
+                  onChange={(e) => setCfg((c) => c ? { ...c, llm_model: e.target.value } : c)}
+                />
+              </div>
+              <div>
+                <label className="field-label">API Key</label>
+                <input
+                  className="path-input" style={{ width: '100%' }} type="password"
+                  value={(cfg as any).llm_api_key || ''}
+                  placeholder={cfg.llm_has_key ? '已配置（留空则保持不变）' : 'sk-...'}
+                  onChange={(e) => setCfg((c) => c ? { ...c, llm_api_key: e.target.value } : c)}
+                />
+                <div className="insp-sub" style={{ marginTop: 6 }}>
+                  Key 仅保存在服务端内存中，不写入数据库与配置文件；重启后需重新填写。
+                </div>
+              </div>
+            </div>
+            <div className="modal-foot">
+              <button className="btn" onClick={() => setShowLlm(false)}>取消</button>
+              <button className="btn btn-primary" onClick={async () => {
+                try {
+                  await api.setConfig({
+                    llm_base_url: cfg.llm_base_url, llm_model: cfg.llm_model,
+                    llm_api_key: (cfg as any).llm_api_key, use_llm: cfg.use_llm,
+                  })
+                  notify('已保存')
+                  setShowLlm(false)
+                } catch (e) { notify(String(e), 'error') }
+              }}>保存</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ============ 设计规范弹窗 ============ */}
+      {showSpec && (
+        <div className="modal-backdrop" onClick={() => setShowSpec(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <span className="modal-title">设计规范速查</span>
+              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowSpec(false)}>✕</button>
+            </div>
+            <div className="modal-body">
+              <div style={{ display: 'grid', gap: 20 }}>
+                <div>
+                  <div className="insp-label">色彩</div>
+                  <p style={{ fontSize: 12, lineHeight: 1.8, color: 'var(--text-2)' }}>
+                    OKLCH 暖调中性灰（chroma 0.005–0.012，色相 60–70）+ 墨黑 + 单一朱红强调。
+                    强调色视觉权重约 10%，只用于入选状态、当前步骤、主操作与焦点环。
+                  </p>
+                </div>
+                <div>
+                  <div className="insp-label">字体</div>
+                  <p style={{ fontSize: 12, lineHeight: 1.8, color: 'var(--text-2)' }}>
+                    三族分工：展示衬线（Iowan Old Style / Songti SC）· UI 系统无衬线（Segoe UI Variable / PingFang SC）
+                    · 数值 DIN（Bahnschrift）。分数启用 tabular-nums 对齐。
+                  </p>
+                </div>
+                <div>
+                  <div className="insp-label">空间</div>
+                  <p style={{ fontSize: 12, lineHeight: 1.8, color: 'var(--text-2)' }}>
+                    4pt 基准（4/8/12/16/24/32/48），开放网格 + 1px 细线分区，不用卡片套卡片。
+                    照片网格用自适应列数。
+                  </p>
+                </div>
+                <div>
+                  <div className="insp-label">无障碍</div>
+                  <p style={{ fontSize: 12, lineHeight: 1.8, color: 'var(--text-2)' }}>
+                    WCAG AA 对比度、完整键盘可达、状态由形状 + 文字而非仅颜色表达、
+                    2px 焦点环、遵循 prefers-reduced-motion。
+                  </p>
+                </div>
+              </div>
+            </div>
+            <div className="modal-foot">
+              <button className="btn btn-primary" onClick={() => setShowSpec(false)}>知道了</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {toast && <div className="toast" data-kind={toast.kind}>{toast.text}</div>}
+    </div>
+  )
+}
+
+/** 触发系统文件夹选择对话框（桌面端走 pywebview 桥，浏览器模式走后端接口）。 */
+async function pickFolder(): Promise<string | null> {
+  const pywebview = (window as any).pywebview
+  if (pywebview?.api?.select_folder) {
+    return await pywebview.api.select_folder()
+  }
+  try {
+    const r = await api.pickFolder()
+    return r.path
+  } catch {
+    return null
+  }
+}

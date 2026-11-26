@@ -1,0 +1,479 @@
+"""L0 文件层：递归扫描、格式解码、EXIF 提取、哈希、pHash、缩略图生成。
+
+关键点：
+- **二次扫描零重复计算**：以 ``(path, size, mtime)`` 判定文件是否变化；未变化则直接
+  复用数据库里已有的 sha256 / phash / 缩略图，不重新读文件内容。
+- **宽容解码**：RAW / HEIC 依赖可选包，缺失时降级（记录 decode_error），不中断扫描。
+- **所有外部输入都当作不可信**：路径越界、大小异常、损坏文件都要被安全吞掉。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import os
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import imagehash
+import numpy as np
+from PIL import Image, ImageOps
+
+# 允许的图片扩展名
+IMAGE_EXTENSIONS: frozenset[str] = frozenset({
+    ".jpg", ".jpeg", ".jpe", ".png", ".webp", ".tif", ".tiff", ".bmp",
+    ".heic", ".heif", ".avif", ".jfif",
+})
+# RAW 扩展名（需要 rawpy）
+RAW_EXTENSIONS: frozenset[str] = frozenset({
+    ".cr2", ".cr3", ".nef", ".nrw", ".arw", ".srf", ".sr2", ".orf", ".raf",
+    ".rw2", ".pef", ".dng", ".raw", ".3fr", ".iiq", ".srw", ".x3f",
+})
+
+#: 缩略图长边像素
+THUMB_EDGE = 640
+#: 送入模型的中间图长边（比缩略图大，供模型层使用）
+PREVIEW_EDGE = 1600
+
+# 可选依赖探测
+try:  # pragma: no cover - 取决于运行环境
+    import rawpy  # type: ignore
+
+    _HAS_RAWPY = True
+except Exception:  # pragma: no cover
+    rawpy = None  # type: ignore
+    _HAS_RAWPY = False
+
+try:  # pragma: no cover
+    import pillow_heif  # type: ignore
+
+    pillow_heif.register_heif_opener()
+    _HAS_HEIF = True
+except Exception:  # pragma: no cover
+    pillow_heif = None  # type: ignore
+    _HAS_HEIF = False
+
+
+@dataclass(slots=True)
+class ScanStats:
+    """扫描统计，供进度条与验收断言使用。"""
+
+    total: int = 0
+    processed: int = 0
+    reused: int = 0          # 命中缓存，未重算
+    failed: int = 0
+    skipped: int = 0
+    started_at: float = field(default_factory=time.time)
+
+    @property
+    def elapsed(self) -> float:
+        return max(1e-6, time.time() - self.started_at)
+
+    def as_dict(self) -> dict[str, float | int]:
+        return {
+            "total": self.total,
+            "processed": self.processed,
+            "reused": self.reused,
+            "failed": self.failed,
+            "skipped": self.skipped,
+            "elapsed": round(self.elapsed, 2),
+            "rate": round(self.processed / self.elapsed, 2),
+        }
+
+
+@dataclass(slots=True)
+class ScanResult:
+    """单张照片的扫描结果。"""
+
+    path: Path
+    rel_path: str
+    source_root: Path
+    size_bytes: int
+    mtime: float
+    sha256: str
+    phash: str | None = None
+    width: int | None = None
+    height: int | None = None
+    format: str | None = None
+    taken_at: str | None = None
+    camera: str | None = None
+    iso: int | None = None
+    aperture: float | None = None
+    shutter: str | None = None
+    focal_length: float | None = None
+    orientation: int = 1
+    thumb_path: str | None = None
+    decode_error: str | None = None
+
+    def to_row(self) -> dict[str, object]:
+        return {
+            "path": str(self.path),
+            "rel_path": self.rel_path,
+            "source_root": str(self.source_root),
+            "size_bytes": self.size_bytes,
+            "mtime": self.mtime,
+            "sha256": self.sha256,
+            "phash": self.phash,
+            "width": self.width,
+            "height": self.height,
+            "format": self.format,
+            "taken_at": self.taken_at,
+            "camera": self.camera,
+            "iso": self.iso,
+            "aperture": self.aperture,
+            "shutter": self.shutter,
+            "focal_length": self.focal_length,
+            "orientation": self.orientation,
+            "thumb_path": self.thumb_path,
+            "decode_error": self.decode_error,
+            "scanned_at": time.time(),
+        }
+
+
+# ---------------------------------------------------------------------------
+# 工具函数
+# ---------------------------------------------------------------------------
+def is_image_file(path: Path) -> bool:
+    """是否为受支持的图片文件。"""
+    return path.suffix.lower() in IMAGE_EXTENSIONS or path.suffix.lower() in RAW_EXTENSIONS
+
+
+def sha256_file(path: Path, chunk: int = 1 << 20) -> str:
+    """分块计算文件 SHA256（大文件不爆内存）。"""
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            block = f.read(chunk)
+            if not block:
+                break
+            h.update(block)
+    return h.hexdigest()
+
+
+def open_image(path: Path) -> Image.Image:
+    """打开图片为 RGB，兼容 RAW / HEIC / EXIF 旋转。
+
+    失败时抛 ``OSError``，由调用方记录 decode_error。
+    """
+    ext = path.suffix.lower()
+    if ext in RAW_EXTENSIONS:
+        if not _HAS_RAWPY:
+            raise OSError(f"缺少 rawpy，无法解码 RAW：{path.name}")
+        with rawpy.imread(str(path)) as raw:
+            rgb = raw.postprocess(
+                use_camera_wb=True,
+                half_size=False,
+                no_auto_bright=False,
+                output_bps=8,
+            )
+            img = Image.fromarray(rgb)
+    else:
+        img = Image.open(path)
+        img.load()
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        elif img.mode == "L":
+            img = img.convert("RGB")
+    # 依据 EXIF Orientation 旋转，保证评分与缩略图方向一致
+    try:
+        img = ImageOps.exif_transpose(img)
+    except Exception:  # pragma: no cover - 少数畸形 EXIF
+        pass
+    return img
+
+
+def extract_exif(path: Path, img: Image.Image | None = None) -> dict[str, object]:
+    """提取 EXIF 关键字段（拍摄时间、相机、ISO、光圈、快门、焦距）。"""
+    info: dict[str, object] = {}
+    exif = None
+    try:
+        if img is not None:
+            exif = img.getexif()
+        else:
+            with Image.open(path) as im:
+                exif = im.getexif()
+    except Exception:
+        return info
+    if not exif:
+        return info
+
+    def _get(tag: int) -> object:
+        try:
+            return exif.get(tag)
+        except Exception:
+            return None
+
+    # 0x0112 Orientation
+    orient = _get(0x0112)
+    if isinstance(orient, int) and 1 <= orient <= 8:
+        info["orientation"] = orient
+
+    # Exif IFD (0x8769) 内的字段
+    try:
+        ifd = exif.get_ifd(0x8769) or {}
+    except Exception:
+        ifd = {}
+
+    dt = _get(0x9003) or _get(0x0132)  # DateTimeOriginal / DateTime
+    if isinstance(dt, str):
+        info["taken_at"] = dt
+
+    make = _get(0x010F)
+    model = _get(0x0110)
+    if make or model:
+        info["camera"] = " ".join(str(x) for x in (make, model) if x).strip()
+
+    iso = ifd.get(0x8827) or _get(0x8827)
+    if isinstance(iso, (int, float)):
+        info["iso"] = int(iso)
+
+    fnum = ifd.get(0x829D) or _get(0x829D)
+    if isinstance(fnum, (int, float)):
+        info["aperture"] = float(fnum)
+
+    expo = ifd.get(0x829A) or _get(0x829A)
+    if isinstance(expo, (int, float)) and expo > 0:
+        # 存成 "1/125" 或 "2s"
+        if expo < 1:
+            info["shutter"] = f"1/{int(round(1 / expo))}"
+        else:
+            info["shutter"] = f"{expo:g}s"
+
+    focal = ifd.get(0x920A) or _get(0x920A)
+    if isinstance(focal, (int, float)):
+        info["focal_length"] = float(focal)
+
+    return info
+
+
+def make_thumb(img: Image.Image, thumb_dir: Path, digest: str, edge: int = THUMB_EDGE) -> str:
+    """生成缩略图（保持比例，长边=edge），返回文件路径。"""
+    thumb_dir.mkdir(parents=True, exist_ok=True)
+    dest = thumb_dir / f"{digest}.jpg"
+    if dest.exists():
+        return str(dest)
+    work = img.copy()
+    work.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+    tmp = dest.with_suffix(".tmp")
+    work.convert("RGB").save(tmp, "JPEG", quality=82, optimize=True)
+    os.replace(tmp, dest)
+    return str(dest)
+
+
+def compute_phash(img: Image.Image) -> str:
+    """感知哈希（用于连拍/相似分组）。"""
+    return str(imagehash.phash(img.convert("RGB")))
+
+
+def compute_dhash(img: Image.Image) -> str:
+    """差值哈希，作为 pHash 的补充信号。"""
+    return str(imagehash.dhash(img.convert("RGB")))
+
+
+# ---------------------------------------------------------------------------
+# 扫描器
+# ---------------------------------------------------------------------------
+class Scanner:
+    """递归扫描目录并把元数据写入数据库。
+
+    使用示例::
+
+        scanner = Scanner(db, thumb_dir)
+        for result in scanner.scan(Path("D:/photos")):
+            ...
+    """
+
+    def __init__(self, db, thumb_dir: Path) -> None:
+        self.db = db
+        self.thumb_dir = Path(thumb_dir)
+        self._cached: dict[str, dict[str, object]] = {}
+        #: 最近一次 scan 的统计（scanner.scan 是生成器，无法直接返回值）
+        self.last_stats = ScanStats()
+
+    # -- 缓存查询 -------------------------------------------------------
+    def _load_cache(self, source_root: Path) -> dict[str, dict[str, object]]:
+        """载入该根目录下已有记录的 (size, mtime, sha256, phash...)。"""
+        key = str(source_root)
+        if key not in self._cached:
+            rows = self.db.query(
+                "SELECT path, size_bytes, mtime, sha256, phash, width, height, format, "
+                "taken_at, camera, iso, aperture, shutter, focal_length, orientation, "
+                "thumb_path, decode_error FROM photos WHERE source_root=?",
+                (key,),
+            )
+            self._cached[key] = {r["path"]: dict(r) for r in rows}
+        return self._cached[key]
+
+    def invalidate_cache(self) -> None:
+        self._cached.clear()
+
+    # -- 主流程 ---------------------------------------------------------
+    def scan(
+        self,
+        source_root: Path,
+        progress: Callable[[ScanStats], None] | None = None,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> Iterator[ScanResult]:
+        """递归扫描 ``source_root``，逐个产出 ``ScanResult``。
+
+        ``should_stop`` 返回 True 时提前中止（支持断点续跑）。
+        """
+        source_root = Path(source_root).expanduser().resolve()
+        if not source_root.is_dir():
+            raise NotADirectoryError(f"源目录不存在或不是目录：{source_root}")
+
+        cache = self._load_cache(source_root)
+        files = sorted(p for p in source_root.rglob("*") if p.is_file() and is_image_file(p))
+        stats = ScanStats(total=len(files))
+        self.last_stats = stats
+
+        for path in files:
+            if should_stop is not None and should_stop():
+                break
+            try:
+                st = path.stat()
+            except OSError:
+                stats.skipped += 1
+                continue
+
+            key = str(path)
+            cached = cache.get(key)
+            if (
+                cached
+                and cached.get("size_bytes") == st.st_size
+                and abs(float(cached.get("mtime") or 0) - st.st_mtime) < 1e-6
+                and cached.get("decode_error") is None
+            ):
+                # 命中缓存：复用全部计算结果，不重读文件内容
+                stats.reused += 1
+                stats.processed += 1
+                yield ScanResult(
+                    path=path,
+                    rel_path=str(path.relative_to(source_root)),
+                    source_root=source_root,
+                    size_bytes=st.st_size,
+                    mtime=st.st_mtime,
+                    sha256=str(cached["sha256"]),
+                    phash=cached.get("phash"),
+                    width=cached.get("width"),
+                    height=cached.get("height"),
+                    format=cached.get("format"),
+                    taken_at=cached.get("taken_at"),
+                    camera=cached.get("camera"),
+                    iso=cached.get("iso"),
+                    aperture=cached.get("aperture"),
+                    shutter=cached.get("shutter"),
+                    focal_length=cached.get("focal_length"),
+                    orientation=int(cached.get("orientation") or 1),
+                    thumb_path=cached.get("thumb_path"),
+                    decode_error=cached.get("decode_error"),
+                )
+                if progress:
+                    progress(stats)
+                continue
+
+            result = self._process_file(path, source_root)
+            if result is None:
+                stats.failed += 1
+                stats.processed += 1
+                if progress:
+                    progress(stats)
+                continue
+
+            self.db.upsert_photo(result.to_row())
+            cache[key] = {
+                "path": key,
+                "size_bytes": result.size_bytes,
+                "mtime": result.mtime,
+                "sha256": result.sha256,
+                "phash": result.phash,
+                "width": result.width,
+                "height": result.height,
+                "format": result.format,
+                "taken_at": result.taken_at,
+                "camera": result.camera,
+                "iso": result.iso,
+                "aperture": result.aperture,
+                "shutter": result.shutter,
+                "focal_length": result.focal_length,
+                "orientation": result.orientation,
+                "thumb_path": result.thumb_path,
+                "decode_error": result.decode_error,
+            }
+            stats.processed += 1
+            yield result
+            if progress:
+                progress(stats)
+
+    def _process_file(self, path: Path, source_root: Path) -> ScanResult | None:
+        """处理单个文件：哈希 → 解码 → EXIF → pHash → 缩略图。"""
+        try:
+            st = path.stat()
+            digest = sha256_file(path)
+        except OSError:
+            return None
+
+        img: Image.Image | None = None
+        decode_error: str | None = None
+        width = height = None
+        fmt = path.suffix.lower().lstrip(".")
+        phash: str | None = None
+        thumb_path: str | None = None
+        exif: dict[str, object] = {}
+
+        try:
+            img = open_image(path)
+            width, height = img.size
+            exif = extract_exif(path, img)
+            phash = compute_phash(img)
+            thumb_path = make_thumb(img, self.thumb_dir, digest)
+        except Exception as exc:  # 损坏文件 / 缺依赖
+            decode_error = f"{type(exc).__name__}: {exc}"[:500]
+        finally:
+            if img is not None:
+                try:
+                    img.close()
+                except Exception:
+                    pass
+
+        return ScanResult(
+            path=path,
+            rel_path=str(path.relative_to(source_root)),
+            source_root=source_root,
+            size_bytes=st.st_size,
+            mtime=st.st_mtime,
+            sha256=digest,
+            phash=phash,
+            width=width,
+            height=height,
+            format=fmt,
+            taken_at=exif.get("taken_at"),  # type: ignore[arg-type]
+            camera=exif.get("camera"),  # type: ignore[arg-type]
+            iso=exif.get("iso"),  # type: ignore[arg-type]
+            aperture=exif.get("aperture"),  # type: ignore[arg-type]
+            shutter=exif.get("shutter"),  # type: ignore[arg-type]
+            focal_length=exif.get("focal_length"),  # type: ignore[arg-type]
+            orientation=int(exif.get("orientation") or 1),  # type: ignore[arg-type]
+            thumb_path=thumb_path,
+            decode_error=decode_error,
+        )
+
+
+def np_to_jpeg_bytes(img: Image.Image, quality: int = 85, max_edge: int | None = None) -> bytes:
+    """把 PIL 图像编码为 JPEG 字节（可限制长边）。"""
+    work = img
+    if max_edge:
+        work = img.copy()
+        work.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    work.convert("RGB").save(buf, "JPEG", quality=quality, optimize=True)
+    return buf.getvalue()
+
+
+def array_to_image(arr: np.ndarray) -> Image.Image:
+    """numpy 灰度/彩色数组 → PIL 图像。"""
+    if arr.ndim == 2:
+        return Image.fromarray(arr.astype(np.uint8), mode="L")
+    return Image.fromarray(arr.astype(np.uint8), mode="RGB")

@@ -1,36 +1,152 @@
-# PhotoCurator — 照片评分筛选软件
+# PhotoCurator
 
-Windows 桌面端照片评分与筛选工具：本地算法全量打分 → 按照片类别套用评分权重 → 可选大模型生成点评与后期建议 → 按阈值把入选照片复制/移动到 `like/` 目录。
+Windows 桌面端 **照片评分 · 分类 · 点评 · 筛选导出** 工具。
 
-当前仓库处于 **方案阶段**，仅包含工程规范与技术文档，尚未写入应用代码。
+按照片题材自动选择评分体系，用本地可解释算法给出多维度分数与扣分原因，
+可选调用 MiniMax 大模型做语义点评与参数级后期建议，最后安全地把入选照片
+复制/移动到目标目录。
 
-## 文档
+```
+源目录 ──> L0 扫描/解码/EXIF/哈希/缩略图/SQLite缓存
+              │
+              ├─> L1 确定性算法（合焦·曝光·噪声·白平衡·水平线）──┐
+              ├─> L2 本地维度（画质·构图·美学）+ CLIP 分类       ├─> L3 归一化融合
+              └─> L2 CLIP zero-shot 分类 ──> 权重模板 W(cat) ──┘        │
+                                                                        ▼
+                                              总分 0~100 + 四维明细 + 扣分原因
+                                                                        │
+                                        （可选）L4 MiniMax M3 点评 / 后期建议
+                                                                        │
+                                                                        ▼
+                                       GUI 评审 → dry-run 预览 → 复制/移动 + 报告
+```
 
-- [`docs/技术方案与开发计划.md`](docs/技术方案与开发计划.md) — 技术可行性分析、GitHub 参考项目实证评估、优化建议、分阶段开发计划
+## 快速开始
 
-## 技术栈（拟定）
+### 环境准备
 
-| 层 | 选型 |
+```bash
+# 建议 Python 3.11（方案锁定版本）；3.13 实测可用
+python -m venv .venv
+.venv/Scripts/pip install -r requirements.lock
+.venv/Scripts/pip install -e .
+```
+
+### 命令行（无需 GUI）
+
+```bash
+photocurator --version
+
+# 1. 扫描源目录（首次会建立缓存）
+photocurator scan D:\Photos\2026
+
+# 2. 本地评分 + 分类 + 连拍去重
+photocurator score D:\Photos\2026
+
+# 3. 全流程（含大模型点评）
+set MINIMAX_API_KEY=sk-xxx
+photocurator run D:\Photos\2026 --llm --top-n 30
+
+# 4. 导出（先预览）
+photocurator export D:\Photos\2026 --target D:\Photos\2026\like --min-score 70 --dry-run
+photocurator export D:\Photos\2026 --target D:\Photos\2026\like --min-score 70 --mode copy
+
+# 5. 检查大模型端点
+photocurator llm-check
+```
+
+### 图形界面
+
+```bash
+# 浏览器模式
+photocurator serve --port 8760     # 打开 http://127.0.0.1:8760
+
+# Windows 桌面窗口（pywebview + WebView2）
+pip install pywebview
+photocurator desktop
+```
+
+前端开发模式：
+
+```bash
+cd web && npm install && npm run dev   # http://localhost:5273，/api 已代理到 8760
+```
+
+## 核心特性
+
+| 需求 | 实现 |
 |---|---|
-| 运行时 | Python 3.11（锁定，不用 3.13） |
-| GUI | FastAPI + React + pywebview(WebView2) |
-| 本地算法 | OpenCV / NumPy / Pillow / rawpy / imagehash |
-| 本地模型 | pyiqa (IQA-PyTorch) + CLIP ViT-B/32 ONNX |
-| 推理后端 | onnxruntime-directml（可选 GPU）+ PyTorch CPU 回退 |
-| 大模型 | MiniMax M3（OpenAI 兼容接口，可配置任意厂商） |
-| 存储 | SQLite（评分缓存 / 断点续跑）+ XMP sidecar |
-| 打包 | PyInstaller onedir，模型首次启动按需下载 |
+| 选源/目标路径、复制或移动 | 默认输出到源目录下的 `like/`；移动=先复制校验→原图移入**回收站**（可还原） |
+| 照片分类 | CLIP ViT-B/32 zero-shot（8 类）+ 启发式兜底；置信度不足时标「待确认」而非强行归类 |
+| 按分类选评分系统 | 8 类权重模板（风景重构图 30%、人像重技术 35%、cos/街拍重美学 35%），多标签按置信度混合 |
+| 多维度评分 | 四维：技术 / 画质 / 构图 / 美学，各维度用**独立信号**，相关系数 0.07~0.41 |
+| 点评 + 后期建议 | 本地模板化规则（离线可用）+ 大模型参数级建议（`曝光 +0.3EV`、`裁切 4:5`） |
+| 本地优先 + 可选大模型 | L1/L2 全量离线跑；L4 默认关闭，只处理 Top-N 候选 + 阈值边界 |
+| 可配 API Key | 界面填 `base_url` + `api_key` + `model`，7 个服务商预设；Key 只存服务端内存 |
+| Git 版本控制 | 本地 git 仓库，分支 `main`，按 Phase 打 tag |
 
-## 本地 git 仓库
+## 安全设计
 
-已初始化，见 `git log`。提交规范与忽略规则见方案文档第 4.3 节。
+- 默认 **复制**，原图不动；`move` 模式走 **Windows 回收站**（`Microsoft.VisualBasic.FileIO`），可还原；
+- 全流程 **dry-run 先行**，界面先出清单再执行；
+- 同名文件自动加后缀，**绝不覆盖**；
+- 保留相对目录结构；导出 `report.csv` / `report.json` / XMP sidecar（Lightroom / darktable / digiKam 可读）；
+- 任何测试都不修改或删除样本原图。
 
-## 状态
+## 项目结构
 
-- [x] 技术可行性分析
-- [x] 参考项目调研与评估
-- [x] 优化建议与开发计划
-- [ ] Phase 0 工程初始化
-- [ ] Phase 1 ~ Phase 7 实现
+```
+photo-curator/
+├── photocurator/
+│   ├── cli.py                 # 命令行入口
+│   ├── config.py              # 运行配置（API Key 只从环境变量读）
+│   ├── desktop.py             # Windows 桌面壳（pywebview）
+│   ├── pipeline/
+│   │   ├── scanner.py         # L0 扫描/解码/EXIF/哈希/缩略图
+│   │   ├── orchestrator.py    # 管线编排（断点续跑）
+│   │   ├── dedup.py           # pHash 连拍分组
+│   │   └── exporter.py        # 复制/移动/dry-run/XMP/报告
+│   ├── scoring/
+│   │   ├── deterministic.py   # L1 五个确定性算子
+│   │   ├── dimensions.py      # 本地画质/构图/美学维度
+│   │   ├── classifier.py      # CLIP + 启发式分类
+│   │   ├── models.py          # pyiqa 封装（优雅降级）
+│   │   ├── templates.py       # 分类权重模板
+│   │   └── fusion.py          # 归一化 + 批内分位数 + 融合
+│   ├── llm/
+│   │   ├── provider.py        # OpenAI 兼容 Provider
+│   │   ├── prompts.py         # Prompt + JSON Schema
+│   │   ├── imageprep.py       # 图片压缩（10MB 限制）
+│   │   └── cache.py           # 缓存/限流/成本统计
+│   ├── storage/db.py          # SQLite
+│   └── server/api.py          # FastAPI
+├── web/                       # React + TypeScript 前端
+├── demo/photos/               # 19 张演示图库
+├── tests/                     # 56 个测试
+├── docs/技术方案与开发计划.md
+└── MODEL_POLICY.md
+```
 
-> 本软件为**非破坏式**工具：默认复制而非移动，默认只读取原图，不修改原始文件。
+## 验收状态
+
+| Phase | 验收标准 | 状态 |
+|---|---|---|
+| P0 工程初始化 | CLI 可运行、git 干净、敏感文件不入库 | ✅ |
+| P1 文件管线 | 二次扫描重复计算 = 0 | ✅ 实测 19/19 复用 |
+| P2 确定性算法 | 模糊/过曝召回 ≥ 90%，单张 < 100 ms | ✅ |
+| P3 本地模型层 | 缺失依赖可优雅降级 | ✅ 降级到启发式分类 |
+| P4 融合与去重 | 四维有区分度、连拍组只出 1 张 | ✅ 维度间相关 0.07~0.41 |
+| P5 大模型层 | JSON 合法率 100%、断网不中断 | ✅ 实测 6/6 合法 |
+| P6 GUI + 导出 | 原图不被修改、无覆盖丢失 | ✅ 实测 19 张原图完好 |
+| P7 打包交付 | 纯净机器双击运行 | ⏳ 待做 |
+
+## 已知限制
+
+1. 启发式分类器在 cos / 街拍细分题材上准确率有限（演示集 10/16），装上 CLIP 后显著提升；
+2. pyiqa 未安装时模型层降级为本地维度，感知质量分精度下降；
+3. 大模型点评依赖联网，单张约 10~30 秒；
+4. 本工具**不做非破坏式编辑**，后期建议是文字，不自动改图。
+
+## 许可
+
+本项目代码 MIT。第三方组件与模型权重的许可详见 [MODEL_POLICY.md](MODEL_POLICY.md)。

@@ -1,0 +1,158 @@
+"""分类 → 评分权重模板。
+
+借鉴 Facet 的「按内容类别加权」思路：同一套维度，不同题材的权重不同。
+风景照片重构图与动态范围，人像重对焦与肤色，cos/街拍重美学与决定性瞬间。
+
+多标签混合：一张照片可以是「cos」且「人像」，此时按置信度做**加权混合**，
+而不是硬性单选。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+TEMPLATE_VERSION = "T-v1"
+
+#: 四个评分维度
+DIMENSIONS: tuple[str, ...] = ("technical", "perceptual", "composition", "aesthetic")
+
+DIMENSION_LABELS: dict[str, str] = {
+    "technical": "技术",
+    "perceptual": "画质",
+    "composition": "构图",
+    "aesthetic": "美学",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class CategoryTemplate:
+    """一个类别的评分权重模板。
+
+    ``weights`` 之和必须为 1.0；``focus`` 描述该类别的专属关注点，
+    用于在点评与建议里解释「为什么这类照片这样评分」。
+    """
+
+    key: str
+    label: str
+    weights: dict[str, float]
+    focus: tuple[str, ...] = ()
+    #: 用于模板化建议的额外提示
+    hints: tuple[str, ...] = ()
+
+    def normalized(self) -> dict[str, float]:
+        total = sum(self.weights.get(d, 0.0) for d in DIMENSIONS)
+        if total <= 0:
+            return {d: 0.25 for d in DIMENSIONS}
+        return {d: self.weights.get(d, 0.0) / total for d in DIMENSIONS}
+
+
+def _tpl(key: str, label: str, tech: float, perc: float, comp: float, aes: float,
+         focus: tuple[str, ...] = (), hints: tuple[str, ...] = ()) -> CategoryTemplate:
+    return CategoryTemplate(
+        key=key,
+        label=label,
+        weights={"technical": tech, "perceptual": perc, "composition": comp, "aesthetic": aes},
+        focus=focus,
+        hints=hints,
+    )
+
+
+#: 类别模板表（权重单位为百分比，内部归一化）
+TEMPLATES: dict[str, CategoryTemplate] = {
+    "landscape": _tpl("landscape", "风景", 30, 20, 30, 20,
+                      focus=("水平线", "动态范围", "地平线位置"),
+                      hints=("建议检查地平线是否水平", "天空高光是否已裁切")),
+    "portrait": _tpl("portrait", "人像", 35, 20, 20, 25,
+                     focus=("眼部合焦", "肤色还原", "面部曝光"),
+                     hints=("确认眼部是否实焦", "留意面部是否欠曝")),
+    "cos": _tpl("cos", "Cos 照", 25, 20, 20, 35,
+                focus=("妆造还原度", "背景干净度", "姿态自然度"),
+                hints=("背景是否干扰主体", "服装细节是否清晰")),
+    "street": _tpl("street", "街拍", 25, 15, 25, 35,
+                   focus=("决定性瞬间", "主体清晰度", "故事感"),
+                   hints=("是否捕捉到关键瞬间", "主体是否被遮挡")),
+    "architecture": _tpl("architecture", "建筑", 30, 20, 35, 15,
+                         focus=("透视校正", "垂直线", "对称性"),
+                         hints=("垂直线是否需要校正", "画面是否对称")),
+    "night": _tpl("night", "夜景", 35, 25, 20, 20,
+                  focus=("高光溢出", "噪声控制", "动态范围"),
+                  hints=("灯牌是否过曝", "暗部噪点是否明显")),
+    "macro": _tpl("macro", "微距", 40, 20, 20, 20,
+                  focus=("景深内合焦面积", "细节放大表现"),
+                  hints=("主体是否落在景深内", "放大后细节是否可用")),
+    "general": _tpl("general", "通用", 30, 20, 25, 25,
+                    focus=("整体观感",),
+                    hints=("未识别到明确题材，按通用标准评分",)),
+}
+
+#: CLIP zero-shot 分类用的类别 → 中文提示模板
+CLASS_PROMPTS: dict[str, str] = {
+    "landscape": "a landscape photograph of mountains, sea, forest or vast nature scenery",
+    "portrait": "a portrait photo of a person's face, close-up headshot",
+    "cos": "a cosplay photo of a person in elaborate costume and makeup, studio setting",
+    "street": "a street photography shot capturing everyday urban life candidly",
+    "architecture": "an architectural photograph of buildings, interior or structural design",
+    "night": "a night photograph of a city scene at night with lights and neon",
+    "macro": "a macro close-up photograph of a tiny subject with extreme detail",
+    "general": "a general photograph that does not fit other specific categories",
+}
+
+#: 反向提示（用于降低误分类）
+CLASS_NEGATIVE_PROMPTS: dict[str, str] = {
+    "landscape": "a close-up of a person, a document screenshot, a cartoon illustration",
+    "portrait": "a wide landscape without people, an empty room, a text document",
+    "cos": "a plain daily portrait without costume, a landscape photo",
+    "street": "a studio product shot, a posed indoor portrait, a screenshot",
+    "architecture": "a person close-up, a nature landscape, food photography",
+    "night": "a daytime outdoor scene, a bright studio photograph",
+    "macro": "a wide-angle landscape, a full-body photo, a distant subject",
+    "general": "a professional studio portrait, a landscape panorama, a product catalog shot",
+}
+
+#: 中文显示名
+CATEGORY_LABELS: dict[str, str] = {k: t.label for k, t in TEMPLATES.items()}
+
+
+def get_template(category: str | None) -> CategoryTemplate:
+    """按类别取模板，未知类别回落到 ``general``。"""
+    if not category:
+        return TEMPLATES["general"]
+    return TEMPLATES.get(category, TEMPLATES["general"])
+
+
+def mix_weights(categories: list[tuple[str, float]]) -> dict[str, float]:
+    """多标签混合权重。
+
+    ``categories`` 为 ``[(类别, 置信度), ...]``，按置信度加权混合各模板。
+    置信度会被归一化，因此调用方无需自己处理。
+    """
+    if not categories:
+        return get_template(None).normalized()
+
+    total_conf = sum(max(0.0, c) for _, c in categories)
+    if total_conf <= 1e-9:
+        # 置信度全为 0 时按等权处理
+        weights = {d: 0.0 for d in DIMENSIONS}
+        for cat, _ in categories:
+            tpl = get_template(cat).normalized()
+            for d in DIMENSIONS:
+                weights[d] += tpl[d] / len(categories)
+        return weights
+
+    weights = {d: 0.0 for d in DIMENSIONS}
+    for cat, conf in categories:
+        tpl = get_template(cat).normalized()
+        w = max(0.0, conf) / total_conf
+        for d in DIMENSIONS:
+            weights[d] += tpl[d] * w
+    return weights
+
+
+def primary_category(categories: list[tuple[str, float]], threshold: float = 0.0) -> str:
+    """取主类别（置信度最高且超过阈值，否则 general）。"""
+    if not categories:
+        return "general"
+    cat, conf = max(categories, key=lambda x: x[1])
+    if conf < threshold:
+        return "general"
+    return cat
