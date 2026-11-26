@@ -25,9 +25,6 @@ import httpx
 
 log = logging.getLogger(__name__)
 
-#: 点评 Prompt 版本号，参与缓存 key
-PROMPT_VERSION = "review-v1"
-
 #: 默认限流（每秒请求数）
 DEFAULT_QPS = 2.0
 

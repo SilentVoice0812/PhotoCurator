@@ -217,6 +217,17 @@ def test_prompt_version_exists() -> None:
     assert "JSON" in build_prompt()
 
 
+def test_llm_categories_match_local_templates() -> None:
+    """大模型类别枚举必须与本地模板一致，否则车辆等题材会被误判为 general。"""
+    from photocurator.llm.prompts import REVIEW_PROMPT, REVIEW_SCHEMA
+    from photocurator.scoring.templates import TEMPLATES
+
+    enum = set(REVIEW_SCHEMA["properties"]["category"]["enum"])
+    assert enum == set(TEMPLATES), f"LLM 类别 {enum} 与本地模板 {set(TEMPLATES)} 不一致"
+    for category in TEMPLATES:
+        assert category in REVIEW_PROMPT, f"Prompt 缺少类别说明：{category}"
+
+
 def test_quota_exhausted_is_not_retried() -> None:
     """额度耗尽的 429 必须立即失败并透传原因，不能无意义重试。"""
 
