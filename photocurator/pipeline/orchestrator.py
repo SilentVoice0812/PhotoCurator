@@ -24,7 +24,7 @@ from ..config import AppConfig
 from ..llm.cache import CostTracker, ReviewOutcome, ReviewService
 from ..llm.imageprep import encode_prepared
 from ..llm.provider import OpenAICompatProvider
-from ..scoring.classifier import classify_image
+from ..scoring.classifier import CLASSIFIER_VERSION, classify_image
 from ..scoring.deterministic import (
     ALGO_VERSION,
     DeterministicMetrics,
@@ -200,7 +200,7 @@ class Pipeline:
                 scored += 1
 
             # --- L2 分类 ---
-            if not self.db.get_classification(pid):
+            if not self.db.get_classification(pid, CLASSIFIER_VERSION):
                 try:
                     img = open_image(path)
                     try:
@@ -211,7 +211,7 @@ class Pipeline:
                     log.warning("分类失败 %s：%s", path.name, exc)
                     result = None
                 if result and result.categories:
-                    self.db.set_classification(pid, result.categories, "cls-v1")
+                    self.db.set_classification(pid, result.categories, CLASSIFIER_VERSION)
                     classified += 1
             else:
                 # 已分类（断点续跑），计入总数便于上层展示整体覆盖率
@@ -332,7 +332,7 @@ class Pipeline:
                 sub_scores=sub_pcts,
             ))
 
-            cls_rows = self.db.get_classification(pid)
+            cls_rows = self.db.get_classification(pid, CLASSIFIER_VERSION)
             cats = [(r["category"], float(r["confidence"])) for r in cls_rows]
             if not cats:
                 cats = [("general", 1.0)]

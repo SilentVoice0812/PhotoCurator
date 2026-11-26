@@ -15,6 +15,7 @@ from photocurator.llm.imageprep import encode_prepared
 from photocurator.llm.prompts import PROMPT_VERSION, build_prompt, validate_review
 from photocurator.llm.provider import (
     OpenAICompatProvider,
+    ProviderError,
     RateLimiter,
     extract_json,
     strip_thinking,
@@ -214,3 +215,27 @@ def test_prompt_version_exists() -> None:
     """Prompt 版本号必须存在（缓存 key 依赖它）。"""
     assert PROMPT_VERSION
     assert "JSON" in build_prompt()
+
+
+def test_quota_exhausted_is_not_retried() -> None:
+    """额度耗尽的 429 必须立即失败并透传原因，不能无意义重试。"""
+
+    class _Resp:
+        status_code = 429
+        text = '{"error":{"message":"已达到 Token Plan 用量上限"}}'
+
+    class _Client:
+        calls = 0
+
+        def post(self, *a, **kw):
+            self.calls += 1
+            return _Resp()
+
+    provider = OpenAICompatProvider("https://example.invalid/v1", "k")
+    client = _Client()
+    provider._client = client  # type: ignore[assignment]
+
+    with pytest.raises(ProviderError, match="额度已用尽"):
+        provider.chat([{"role": "user", "content": "hi"}])
+
+    assert client.calls == 1, f"额度错误不应重试，实际调用 {client.calls} 次"

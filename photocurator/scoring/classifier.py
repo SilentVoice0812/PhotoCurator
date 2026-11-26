@@ -30,7 +30,7 @@ from .templates import (
 
 log = logging.getLogger(__name__)
 
-CLASSIFIER_VERSION = "CLIP-v1"
+CLASSIFIER_VERSION = "CLIP-v2"
 
 #: 分类器判定置信度低于此值时，标记为「待确认」，不强行归类
 LOW_CONFIDENCE = 0.35
@@ -490,7 +490,7 @@ def classify_image(img: Image.Image, prefer_clip: bool = True) -> Classification
     heur_cat, heur_conf = heuristic.categories[0]
 
     # CLIP 很有把握 → 直接采信
-    if clip_conf >= 0.60:
+    if clip_conf >= 0.50:
         return ClassificationResult(categories=clip_res.categories, backend="clip+heuristic")
 
     # 两者一致 → 互相印证，置信度取较高者

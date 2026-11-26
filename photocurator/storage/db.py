@@ -19,7 +19,7 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS photos (
     orientation   INTEGER DEFAULT 1,
     thumb_path    TEXT,
     decode_error  TEXT,
+    meta_version  INTEGER NOT NULL DEFAULT 0,
     scanned_at    REAL NOT NULL,
     UNIQUE (sha256, size_bytes, mtime)
 );
@@ -187,6 +188,12 @@ class Database:
     def _init_schema(self) -> None:
         with self._write_lock:
             self.conn.executescript(_SCHEMA)
+            # 轻量迁移：旧库没有 meta_version 列时补上（默认 0，会触发重扫）
+            cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(photos)")}
+            if "meta_version" not in cols:
+                self.conn.execute(
+                    "ALTER TABLE photos ADD COLUMN meta_version INTEGER NOT NULL DEFAULT 0"
+                )
             self.conn.execute(
                 "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -231,12 +238,14 @@ class Database:
             "path", "rel_path", "source_root", "size_bytes", "mtime", "sha256",
             "phash", "width", "height", "format", "taken_at", "camera", "iso",
             "aperture", "shutter", "focal_length", "orientation", "thumb_path",
-            "decode_error", "scanned_at",
+            "decode_error", "meta_version", "scanned_at",
         ]
         data = {c: rec.get(c) for c in cols}
         # scanned_at 为入库时间戳，调用方不必关心
         if data.get("scanned_at") is None:
             data["scanned_at"] = time.time()
+        if data.get("meta_version") is None:
+            data["meta_version"] = 0
         placeholders = ", ".join(f":{c}" for c in cols)
         updates = ", ".join(f"{c}=excluded.{c}" for c in cols if c not in ("path",))
         with self._write_lock:

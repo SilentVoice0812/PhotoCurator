@@ -209,12 +209,25 @@ class OpenAICompatProvider:
         for attempt in range(self.max_retries):
             self._limiter.acquire()
             try:
-                r = self._client.post(f"{self.base_url}/chat/completions", json=payload, headers=self._headers())
+                r = self._client.post(
+                    f"{self.base_url}/chat/completions", json=payload, headers=self._headers()
+                )
                 if r.status_code == 429:
-                    # 限流：指数退避
+                    body = r.text[:600]
+                    # 区分「临时限流」与「额度耗尽」：后者重试没有意义，
+                    # 必须把真实原因透传给用户，否则日志里只剩一个无信息的 None。
+                    quota_exhausted = (
+                        "用量上限" in body
+                        or "quota" in body.lower()
+                        or "insufficient" in body.lower()
+                        or "credit" in body.lower()
+                    )
+                    if quota_exhausted:
+                        raise ProviderError(f"大模型额度已用尽：{body}")
                     delay = 2.0 * (2 ** attempt)
-                    log.warning("大模型限流(429)，第 %d 次退避 %.1fs", attempt + 1, delay)
+                    log.warning("大模型限流(429)，第 %d 次退避 %.1fs：%s", attempt + 1, delay, body)
                     time.sleep(delay)
+                    last_exc = ProviderError(f"HTTP 429: {body}")
                     continue
                 if r.status_code >= 400:
                     raise ProviderError(f"HTTP {r.status_code}: {r.text[:400]}")

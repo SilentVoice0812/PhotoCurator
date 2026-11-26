@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-TEMPLATE_VERSION = "T-v1"
+TEMPLATE_VERSION = "T-v2"
 
 #: 四个评分维度
 DIMENSIONS: tuple[str, ...] = ("technical", "perceptual", "composition", "aesthetic")
@@ -80,6 +80,9 @@ TEMPLATES: dict[str, CategoryTemplate] = {
     "macro": _tpl("macro", "微距", 40, 20, 20, 20,
                   focus=("景深内合焦面积", "细节放大表现"),
                   hints=("主体是否落在景深内", "放大后细节是否可用")),
+    "vehicle": _tpl("vehicle", "车辆", 30, 20, 25, 25,
+                    focus=("车身线条", "反光控制", "主体清晰度"),
+                    hints=("检查车身反光是否过曝", "主体是否落在景深内")),
     "general": _tpl("general", "通用", 30, 20, 25, 25,
                     focus=("整体观感",),
                     hints=("未识别到明确题材，按通用标准评分",)),
@@ -97,6 +100,7 @@ CLASS_PROMPTS: dict[str, str] = {
     "architecture": "an architectural photograph of buildings and geometric structures, facade with windows",
     "night": "a night photograph of a city at night, dark scene lit by neon signs and street lamps",
     "macro": "an extreme macro photograph of a single insect or flower petal filling the whole frame with microscopic detail",
+    "vehicle": "an automotive photograph of a car or motorcycle, vehicle with wheels, car showroom or road scene, clear body shape",
 }
 
 #: 反向提示（用于抑制误分类）。
@@ -110,6 +114,7 @@ CLASS_NEGATIVE_PROMPTS: dict[str, str] = {
     "architecture": "a person close-up, a nature landscape, food photography, a pet portrait",
     "night": "a daytime outdoor scene, a bright studio photograph, a plain wall",
     "macro": "a wide-angle landscape, a full-body photo, a distant subject, a plain wall",
+    "vehicle": "a person portrait, a building facade, a landscape panorama, a flower close-up",
 }
 
 #: 通用提示：仅用于判断「这张照片是否真的属于某个具体类别」，

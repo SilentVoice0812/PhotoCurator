@@ -32,6 +32,9 @@ RAW_EXTENSIONS: frozenset[str] = frozenset({
     ".rw2", ".pef", ".dng", ".raw", ".3fr", ".iiq", ".srw", ".x3f",
 })
 
+#: 元数据解析版本：EXIF 提取逻辑变更时递增，旧缓存自动失效
+META_VERSION = 2
+
 #: 缩略图长边像素
 THUMB_EDGE = 640
 #: 送入模型的中间图长边（比缩略图大，供模型层使用）
@@ -106,6 +109,7 @@ class ScanResult:
     orientation: int = 1
     thumb_path: str | None = None
     decode_error: str | None = None
+    meta_version: int = META_VERSION
 
     def to_row(self) -> dict[str, object]:
         return {
@@ -128,6 +132,7 @@ class ScanResult:
             "orientation": self.orientation,
             "thumb_path": self.thumb_path,
             "decode_error": self.decode_error,
+            "meta_version": self.meta_version,
             "scanned_at": time.time(),
         }
 
@@ -205,6 +210,29 @@ def extract_exif(path: Path, img: Image.Image | None = None) -> dict[str, object
         except Exception:
             return None
 
+    def _num(value: object) -> float | None:
+        """把 EXIF 数值转成 float。
+
+        Pillow 把 FNumber / ExposureTime / FocalLength 解析为
+        ``PIL.TiffImagePlugin.IFDRational``，它不是 ``int`` / ``float`` 的子类；
+        直接做 ``isinstance(v, (int, float))`` 会把这些字段全部丢掉。
+        """
+        if value is None:
+            return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, (tuple, list)) and len(value) == 2:
+            try:
+                numerator, denominator = value
+                if float(denominator) != 0:
+                    return float(numerator) / float(denominator)
+            except (TypeError, ValueError, ZeroDivisionError):
+                pass
+        try:
+            return float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+
     # 0x0112 Orientation
     orient = _get(0x0112)
     if isinstance(orient, int) and 1 <= orient <= 8:
@@ -216,7 +244,12 @@ def extract_exif(path: Path, img: Image.Image | None = None) -> dict[str, object
     except Exception:
         ifd = {}
 
-    dt = _get(0x9003) or _get(0x0132)  # DateTimeOriginal / DateTime
+    dt = _get(0x9003) or ifd.get(0x9003) or _get(0x0132)  # DateTimeOriginal / DateTime
+    if isinstance(dt, bytes):
+        try:
+            dt = dt.decode("ascii", errors="ignore").rstrip("\x00")
+        except Exception:
+            dt = None
     if isinstance(dt, str):
         info["taken_at"] = dt
 
@@ -225,25 +258,25 @@ def extract_exif(path: Path, img: Image.Image | None = None) -> dict[str, object
     if make or model:
         info["camera"] = " ".join(str(x) for x in (make, model) if x).strip()
 
-    iso = ifd.get(0x8827) or _get(0x8827)
-    if isinstance(iso, (int, float)):
+    iso = _num(ifd.get(0x8827) or _get(0x8827))
+    if iso is not None:
         info["iso"] = int(iso)
 
-    fnum = ifd.get(0x829D) or _get(0x829D)
-    if isinstance(fnum, (int, float)):
-        info["aperture"] = float(fnum)
+    fnum = _num(ifd.get(0x829D) or _get(0x829D))
+    if fnum is not None:
+        info["aperture"] = fnum
 
-    expo = ifd.get(0x829A) or _get(0x829A)
-    if isinstance(expo, (int, float)) and expo > 0:
+    expo = _num(ifd.get(0x829A) or _get(0x829A))
+    if expo is not None and expo > 0:
         # 存成 "1/125" 或 "2s"
         if expo < 1:
             info["shutter"] = f"1/{int(round(1 / expo))}"
         else:
             info["shutter"] = f"{expo:g}s"
 
-    focal = ifd.get(0x920A) or _get(0x920A)
-    if isinstance(focal, (int, float)):
-        info["focal_length"] = float(focal)
+    focal = _num(ifd.get(0x920A) or _get(0x920A))
+    if focal is not None:
+        info["focal_length"] = focal
 
     return info
 
@@ -300,7 +333,7 @@ class Scanner:
             rows = self.db.query(
                 "SELECT path, size_bytes, mtime, sha256, phash, width, height, format, "
                 "taken_at, camera, iso, aperture, shutter, focal_length, orientation, "
-                "thumb_path, decode_error FROM photos WHERE source_root=?",
+                "thumb_path, decode_error, meta_version FROM photos WHERE source_root=?",
                 (key,),
             )
             self._cached[key] = {r["path"]: dict(r) for r in rows}
@@ -345,6 +378,7 @@ class Scanner:
                 and cached.get("size_bytes") == st.st_size
                 and abs(float(cached.get("mtime") or 0) - st.st_mtime) < 1e-6
                 and cached.get("decode_error") is None
+                and int(cached.get("meta_version") or 0) == META_VERSION
             ):
                 # 命中缓存：复用全部计算结果，不重读文件内容
                 stats.reused += 1
@@ -369,6 +403,7 @@ class Scanner:
                     orientation=int(cached.get("orientation") or 1),
                     thumb_path=cached.get("thumb_path"),
                     decode_error=cached.get("decode_error"),
+                    meta_version=META_VERSION,
                 )
                 if progress:
                     progress(stats)
@@ -401,6 +436,7 @@ class Scanner:
                 "orientation": result.orientation,
                 "thumb_path": result.thumb_path,
                 "decode_error": result.decode_error,
+                "meta_version": result.meta_version,
             }
             stats.processed += 1
             yield result
