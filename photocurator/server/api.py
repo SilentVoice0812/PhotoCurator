@@ -322,10 +322,20 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
                    p.taken_at, p.camera, p.iso, p.aperture, p.shutter, p.focal_length,
                    a.total, a.dims, a.category, a.reasons, a.group_id, a.is_group_best,
                    o.decision, o.category AS ov_category, o.note,
-                   (SELECT COUNT(*) FROM group_members gm WHERE gm.photo_id=p.id) AS group_size
+                   COALESCE(gm.cnt, 0) AS group_size
             FROM photos p
             LEFT JOIN assessments a ON a.photo_id=p.id
             LEFT JOIN overrides o ON o.photo_id=p.id
+            LEFT JOIN (
+                -- 组内成员数：group_members 每行是一个成员，
+                -- 因此要按 group_id 聚合出「该组有多少张」，再映射回每个成员。
+                SELECT m.photo_id, g.cnt
+                FROM group_members m
+                JOIN (
+                    SELECT group_id, COUNT(*) AS cnt
+                    FROM group_members GROUP BY group_id
+                ) g ON g.group_id = m.group_id
+            ) gm ON gm.photo_id=p.id
             {clause}
             ORDER BY {order}
             LIMIT ? OFFSET ?
@@ -359,28 +369,56 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             for name, s in scores.items()
         }
 
-        # 模板化建议（离线兜底）
+        # 模板化建议（离线兜底）：需要「批内分位数」上下文，
+        # 因为绝对 Laplacian 值跨题材不可比，批内相对位置才有意义。
         suggestions = []
         raw = scores.get("sharpness")
         noise = scores.get("noise")
         if raw is not None:
             from ..scoring.deterministic import DeterministicMetrics
+            from ..scoring.fusion import percentile_rank
+
+            def _batch_percentile(metric: str, value: float | None) -> float:
+                """该指标在全体照片中的分位数。"""
+                if value is None:
+                    return 0.5
+                vals = [
+                    float(r["raw_value"])
+                    for r in state.db.query(
+                        "SELECT s.raw_value FROM scores s "
+                        "JOIN photos p ON p.id = s.photo_id "
+                        "WHERE s.metric = ? AND s.raw_value IS NOT NULL",
+                        (metric,),
+                    )
+                ]
+                if len(vals) < 2:
+                    return 0.5
+                ranks = percentile_rank(vals)
+                return float(ranks[min(range(len(vals)), key=lambda i: abs(vals[i] - value))])
+
+            def _sv(metric: str) -> float:
+                row = scores.get(metric)
+                return float(row["raw_value"] or 0.0) if row else 0.0
 
             m = DeterministicMetrics(
-                sharpness=float(raw["raw_value"] or 0),
-                exposure=float((scores.get("exposure") or {"raw_value": 0})["raw_value"] or 0),
-                noise=float((noise or {"raw_value": 0})["raw_value"] or 0),
-                white_balance=float((scores.get("white_balance") or {"raw_value": 0})["raw_value"] or 0),
-                level=float((scores.get("level") or {"raw_value": 0})["raw_value"] or 0),
-                exposure_bias_ev=float((scores.get("exposure_bias_ev") or {"raw_value": 0})["raw_value"] or 0),
-                tilt_degrees=float((scores.get("tilt_degrees") or {"raw_value": 0})["raw_value"] or 0),
-                highlight_ratio=0.0,
-                shadow_ratio=0.0,
-                color_cast=0.0,
-                focus_score=float((scores.get("focus_score") or {"raw_value": 0})["raw_value"] or 0),
-                mean_luma=0.0,
+                sharpness=_sv("sharpness"),
+                exposure=_sv("exposure"),
+                noise=_sv("noise"),
+                white_balance=_sv("white_balance"),
+                level=_sv("level"),
+                exposure_bias_ev=_sv("exposure_bias_ev"),
+                tilt_degrees=_sv("tilt_degrees"),
+                highlight_ratio=_sv("highlight_ratio"),
+                shadow_ratio=_sv("shadow_ratio"),
+                color_cast=_sv("color_cast"),
+                focus_score=_sv("focus_score"),
+                mean_luma=_sv("mean_luma"),
             )
-            suggestions = [s.as_dict() for s in template_suggestions(m, 0.5, 0.5)]
+            sharp_pct = _batch_percentile("sharpness", m.sharpness)
+            noise_pct = _batch_percentile("noise", m.noise)
+            suggestions = [
+                s.as_dict() for s in template_suggestions(m, sharp_pct, noise_pct)
+            ]
 
         llm_row = state.db.query_one(
             "SELECT * FROM llm_reviews WHERE photo_id=? ORDER BY created_at DESC LIMIT 1",

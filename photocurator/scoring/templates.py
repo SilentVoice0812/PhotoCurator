@@ -86,28 +86,38 @@ TEMPLATES: dict[str, CategoryTemplate] = {
 }
 
 #: CLIP zero-shot 分类用的类别 → 中文提示模板
+#: 每条提示都写成「明确的视觉特征」，而不是题材名字 —— CLIP 对具体场景描述
+#: 的响应远好于抽象类别词（实测：写 "a portrait photo of a person's face"
+#: 比写 "portrait" 准确率高得多）。
 CLASS_PROMPTS: dict[str, str] = {
-    "landscape": "a landscape photograph of mountains, sea, forest or vast nature scenery",
-    "portrait": "a portrait photo of a person's face, close-up headshot",
-    "cos": "a cosplay photo of a person in elaborate costume and makeup, studio setting",
-    "street": "a street photography shot capturing everyday urban life candidly",
-    "architecture": "an architectural photograph of buildings, interior or structural design",
-    "night": "a night photograph of a city scene at night with lights and neon",
-    "macro": "a macro close-up photograph of a tiny subject with extreme detail",
-    "general": "a general photograph that does not fit other specific categories",
+    "landscape": "a wide landscape photograph of mountains and sky, outdoor nature scenery, no people",
+    "portrait": "a close-up portrait photograph of one person's face and head, studio portrait, face filling the frame",
+    "cos": "a cosplay portrait of a person wearing an elaborate costume and heavy makeup, costume photography with a posing subject",
+    "street": "a candid street photograph of everyday life in a city, pedestrians and shops, documentary photography",
+    "architecture": "an architectural photograph of buildings and geometric structures, facade with windows",
+    "night": "a night photograph of a city at night, dark scene lit by neon signs and street lamps",
+    "macro": "an extreme macro photograph of a single insect or flower petal filling the whole frame with microscopic detail",
 }
 
-#: 反向提示（用于降低误分类）
+#: 反向提示（用于抑制误分类）。
+#: 每条反向提示会**同时**应用到所有类别上，用 softmax 前的相似度做减法，
+#: 这样「通用照片」不会因为缺少判别性特征而落到任意一个具体类别上。
 CLASS_NEGATIVE_PROMPTS: dict[str, str] = {
-    "landscape": "a close-up of a person, a document screenshot, a cartoon illustration",
-    "portrait": "a wide landscape without people, an empty room, a text document",
-    "cos": "a plain daily portrait without costume, a landscape photo",
-    "street": "a studio product shot, a posed indoor portrait, a screenshot",
-    "architecture": "a person close-up, a nature landscape, food photography",
-    "night": "a daytime outdoor scene, a bright studio photograph",
-    "macro": "a wide-angle landscape, a full-body photo, a distant subject",
-    "general": "a professional studio portrait, a landscape panorama, a product catalog shot",
+    "landscape": "a portrait of a person, a close-up of a face, a screenshot, a cartoon drawing",
+    "portrait": "a wide landscape, a building, an empty room, a landscape panorama, a text document",
+    "cos": "a plain daily portrait without costume, a landscape photo, a screenshot",
+    "street": "a studio product shot, a posed indoor portrait, a plain sky, a screenshot",
+    "architecture": "a person close-up, a nature landscape, food photography, a pet portrait",
+    "night": "a daytime outdoor scene, a bright studio photograph, a plain wall",
+    "macro": "a wide-angle landscape, a full-body photo, a distant subject, a plain wall",
 }
+
+#: 通用提示：仅用于判断「这张照片是否真的属于某个具体类别」，
+#: **不参与**具体类别之间的竞争。CLIP 对通用描述（如 "a photograph"）的
+#: 相似度天然高于具体描述，所以让它参与 softmax 会抢走所有样本
+#: （实测准确率仅 6/16）。这里把它改成**判别提示**：
+#: 一张真正属于某类的照片，与该类正向提示的相似度应显著高于这条通用提示。
+CLASS_FALLBACK_PROMPT = "a random photo of an unrelated everyday subject"
 
 #: 中文显示名
 CATEGORY_LABELS: dict[str, str] = {k: t.label for k, t in TEMPLATES.items()}

@@ -312,8 +312,18 @@ class Database:
         return self.query_one("SELECT * FROM overrides WHERE photo_id=?", (photo_id,))
 
     def set_assessment(self, photo_id: int, total: float, dims: dict[str, float],
-                       category: str | None, group_id: str | None, is_group_best: bool,
+                       category: str | None, group_id: str | None, is_group_best: bool | None,
                        reasons: list[str], template_version: str) -> None:
+        """写入融合结果。
+
+        ``is_group_best`` 语义：
+        - ``None``  → 该照片**不属于任何相似组**（不是「组内非最优」）；
+        - ``True``  → 组内最优；
+        - ``False`` → 组内非最优。
+
+        这三态必须区分：把「未分组」写成 False 会让导出与点评逻辑
+        把未分组照片误当作组内次优而过滤掉。
+        """
         self.execute(
             "INSERT INTO assessments(photo_id, total, dims, category, group_id, is_group_best, "
             "reasons, template_version, updated_at) VALUES(?,?,?,?,?,?,?,?,strftime('%s','now')) "
@@ -322,7 +332,8 @@ class Database:
             "is_group_best=excluded.is_group_best, reasons=excluded.reasons, "
             "template_version=excluded.template_version, updated_at=excluded.updated_at",
             (photo_id, total, json.dumps(dims, ensure_ascii=False), category, group_id,
-             int(is_group_best), json.dumps(reasons, ensure_ascii=False), template_version),
+             None if is_group_best is None else int(is_group_best),
+             json.dumps(reasons, ensure_ascii=False), template_version),
         )
 
     def get_assessments(self) -> dict[int, sqlite3.Row]:

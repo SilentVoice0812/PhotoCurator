@@ -282,3 +282,39 @@ def test_export_respects_min_score(pipeline: Pipeline, sample_dir: Path, tmp_pat
     loose = build_plan(pipeline.db, sample_dir, target, min_score=0)
     strict = build_plan(pipeline.db, sample_dir, target, min_score=99)
     assert strict.count < loose.count
+
+
+def test_group_best_has_three_states(pipeline: Pipeline, sample_dir: Path) -> None:
+    """``is_group_best`` 必须区分三态（回归测试）。
+
+    ``NULL`` = 未分组、``1`` = 组内最优、``0`` = 组内次优。
+    把「未分组」误写成 ``0`` 会让导出与点评逻辑把这些照片全部过滤掉
+    （这是一个真实发生过的 bug：19 张照片只剩 1 张进了点评候选）。
+    """
+    pipeline.scan(sample_dir)
+    pipeline.analyze(sample_dir)
+    pipeline.fuse_and_group(sample_dir)
+
+    states = {
+        r["is_group_best"]: r["c"]
+        for r in pipeline.db.query(
+            "SELECT is_group_best, COUNT(*) AS c FROM assessments GROUP BY is_group_best"
+        )
+    }
+    assert None in states, "未分组照片的 is_group_best 应为 NULL"
+    # 9 张图分 3 组（2 + 3 + 2 = 7 张在组内）+ 2 张未分组
+    assert states.get(None) == 2, f"未分组数量应为 2，实际 {states.get(None)}"
+    assert states.get(1) == 3, f"组内最优应为 3（每组 1 张），实际 {states.get(1)}"
+    assert states.get(0) == 4, f"组内次优应为 4，实际 {states.get(0)}"
+
+
+def test_ungrouped_photos_are_exported(pipeline: Pipeline, sample_dir: Path, tmp_path: Path) -> None:
+    """未分组照片必须全部进入导出清单（回归测试）。"""
+    pipeline.scan(sample_dir)
+    pipeline.analyze(sample_dir)
+    pipeline.fuse_and_group(sample_dir)
+
+    target = tmp_path / "out"
+    plan = build_plan(pipeline.db, sample_dir, target, min_score=0)
+    # 9 张图，3 个相似组（各出 1 张最优）+ 2 张未分组 → 5 张入选
+    assert plan.count == 5, f"应导出 5 张，实际 {plan.count}"

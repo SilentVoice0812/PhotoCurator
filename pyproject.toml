@@ -34,6 +34,11 @@ models = [
     "onnxruntime>=1.18",
     "onnxruntime-directml>=1.18",
 ]
+# CLIP 分类（可选，约 350 MB 权重首次下载）
+clip = [
+    "torch>=2.0",
+    "open_clip_torch>=2.24",
+]
 dev = ["pytest>=8.0", "ruff>=0.4", "mypy>=1.10"]
 
 [project.scripts]

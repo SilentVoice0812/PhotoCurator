@@ -141,6 +141,8 @@ def build_plan(
         decision = r["decision"]
         if decision == "exclude":
             continue
+        # 连拍组过滤：**只过滤明确标记为「组内非最优」的照片**（is_group_best = 0）。
+        # is_group_best = NULL 表示该照片不属于任何相似组，必须保留。
         if keep_only_best_in_group and r["is_group_best"] is not None and not r["is_group_best"]:
             # 组内非最优：若人工标记为 keep 则保留，否则跳过
             if decision != "keep":

@@ -186,6 +186,15 @@ class Pipeline:
                                  None, None, False, ALGO_VERSION)
                 self.db.set_score(pid, "focus_score", metrics.focus_score,
                                  None, None, False, ALGO_VERSION)
+                # 建议生成所需的原始量（高光/欠曝比例、色偏、平均亮度）
+                self.db.set_score(pid, "highlight_ratio", metrics.highlight_ratio,
+                                 None, None, False, ALGO_VERSION)
+                self.db.set_score(pid, "shadow_ratio", metrics.shadow_ratio,
+                                 None, None, False, ALGO_VERSION)
+                self.db.set_score(pid, "color_cast", metrics.color_cast,
+                                 None, None, False, ALGO_VERSION)
+                self.db.set_score(pid, "mean_luma", metrics.mean_luma,
+                                 None, None, False, ALGO_VERSION)
                 scored += 1
             else:
                 scored += 1
@@ -343,8 +352,11 @@ class Pipeline:
             else:
                 total = f.total
             fused_by_id[pid] = f
+            # group_id / is_group_best 保持 NULL —— 分组信息在下一步统一写入。
+            # 这里若写 is_group_best=False，会让「未分组」的照片被误判为
+            # 「组内非最优」而被导出与点评逻辑过滤掉。
             self.db.set_assessment(
-                pid, total, f.dims, cat, None, False, f.reasons, TEMPLATE_VERSION
+                pid, total, f.dims, cat, None, None, f.reasons, TEMPLATE_VERSION
             )
 
         # ---- 去重分组（用本轮融合后的分数，组内选最优）----
@@ -379,6 +391,21 @@ class Pipeline:
                     row["category"], g.group_id, mid == g.best_id,
                     json_loads_list(row["reasons"]), row["template_version"],
                 )
+
+        # 组外照片必须显式重置为 NULL（不是 False），
+        # 否则「未分组」会被误判成「组内非最优」而从导出/点评中过滤掉。
+        grouped_ids = {mid for g in groups for mid in g.members}
+        for pid in ids:
+            if pid in grouped_ids:
+                continue
+            row = self.db.query_one("SELECT * FROM assessments WHERE photo_id=?", (pid,))
+            if row is None:
+                continue
+            self.db.set_assessment(
+                pid, float(row["total"]), json_loads_dict(row["dims"]),
+                row["category"], None, None,
+                json_loads_list(row["reasons"]), row["template_version"],
+            )
 
         if progress:
             progress("fuse", len(ids), len(ids), f"{len(groups)} 个相似组")
@@ -428,12 +455,18 @@ class Pipeline:
                 selected.add(i)
 
         candidates = [rows[i] for i in sorted(selected)]
-        # 组内非最优的直接排除，不浪费大模型额度
+        # 组内非最优的直接排除，不浪费大模型额度。
+        # 注意三态：is_group_best = NULL 表示未分组 → 保留；
+        #                     = 0 表示组内次优 → 排除；
+        #                     = 1 表示组内最优 → 保留。
         group_flags = {
-            int(r["photo_id"]): bool(r["is_group_best"])
+            int(r["photo_id"]): r["is_group_best"]
             for r in self.db.query("SELECT photo_id, is_group_best FROM assessments")
         }
-        candidates = [r for r in candidates if group_flags.get(int(r["id"]), True)]
+        candidates = [
+            r for r in candidates
+            if group_flags.get(int(r["id"])) in (None, 1)
+        ]
 
         service = ReviewService(provider, self.db)
         items: list[tuple[int, str, str]] = []
