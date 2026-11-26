@@ -46,12 +46,32 @@ class DesktopApp:
 
     def __init__(self) -> None:
         self._window = None
+        self._webview = None
 
-    def set_window(self, window) -> None:
+    def set_window(self, window, webview_module=None) -> None:
         self._window = window
+        self._webview = webview_module
 
     def select_folder(self) -> str | None:
-        """打开系统文件夹选择对话框，返回所选路径。"""
+        """打开系统文件夹选择对话框，返回所选路径。
+
+        打包版不包含 tkinter，必须用 pywebview 自带的原生文件夹对话框。
+        """
+        if self._window is not None and self._webview is not None:
+            try:
+                dialog_enum = getattr(self._webview, "FileDialog", None)
+                dialog_type = (
+                    dialog_enum.FOLDER if dialog_enum is not None
+                    else self._webview.FOLDER_DIALOG
+                )
+                chosen = self._window.create_file_dialog(
+                    dialog_type=dialog_type, allow_multiple=False
+                )
+                if chosen:
+                    return str(chosen[0])
+            except Exception:
+                pass
+        # 浏览器模式/开发环境：tkinter 可用时降级
         try:
             import tkinter as tk
             from tkinter import filedialog
@@ -87,7 +107,7 @@ def start_webview(webview_module, url: str, api: "DesktopApp", debug: bool = Fal
         window = webview_module.create_window(
             "PhotoCurator · 影像筛选工作台", url, js_api=api, **window_kwargs
         )
-    api.set_window(window)
+    api.set_window(window, webview_module)
     if legacy_js_api:
         webview_module.start(js_api=api, debug=debug)
     else:

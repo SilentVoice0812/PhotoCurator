@@ -187,6 +187,11 @@ button { cursor: pointer; }
 .progress { flex: 1; height: 4px; background: var(--ink-100); border-radius: 2px; overflow: hidden; }
 .progress > i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .7s var(--ease); }
 .progress-txt { font: 500 12px/1 var(--font-data); color: var(--text-2); white-space: nowrap; }
+.done-strip, .error-strip {
+  margin-top: var(--s4); padding: 9px 12px; border-left: 3px solid var(--positive);
+  background: var(--ink-100); font: 500 12px/1.5 var(--font-data); color: var(--text-2);
+}
+.error-strip { border-left-color: var(--accent); color: var(--accent-strong); }
 
 /* ---------- weight template ---------- */
 .weights { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--s6); }
@@ -231,6 +236,14 @@ button { cursor: pointer; }
   display: grid; place-items: center; font-size: 11px; color: #fff;
 }
 .photo[data-selected="true"] .photo-check { background: var(--accent); border-color: var(--accent); }
+.photo-status {
+  position: absolute; left: 8px; bottom: 8px;
+  padding: 3px 7px; border-radius: var(--r);
+  background: oklch(20% .012 60 / .82); color: #fff;
+  font: 500 10px/1.2 var(--font-ui); letter-spacing: .04em;
+}
+.photo-status[data-state="working"] { background: var(--accent); }
+.photo-status[data-state="done"] { background: var(--positive); }
 .photo-meta { padding: 9px 10px 10px; }
 .photo-name { font-size: 12px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .photo-sub { font-size: 11px; color: var(--text-3); margin-top: 3px; display: flex; gap: 8px; }

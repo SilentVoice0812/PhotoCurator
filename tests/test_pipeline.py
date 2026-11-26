@@ -318,3 +318,20 @@ def test_ungrouped_photos_are_exported(pipeline: Pipeline, sample_dir: Path, tmp
     plan = build_plan(pipeline.db, sample_dir, target, min_score=0)
     # 9 张图，3 个相似组（各出 1 张最优）+ 2 张未分组 → 5 张入选
     assert plan.count == 5, f"应导出 5 张，实际 {plan.count}"
+
+
+def test_scanner_skips_default_like_output_dir(tmp_path: Path) -> None:
+    """默认导出目录 source/like/ 不能被再次当作待筛选照片。"""
+    from photocurator.pipeline.scanner import Scanner
+
+    src = tmp_path / "photos"
+    src.mkdir()
+    make_test_image(src / "real.jpg", 1)
+    like = src / "like"
+    like.mkdir()
+    make_test_image(like / "already_exported.jpg", 2)
+
+    cfg = AppConfig(home=tmp_path / "home")
+    db = Database(cfg.db_path)
+    scanned = [r.path.name for r in Scanner(db, cfg.thumb_dir).scan(src)]
+    assert scanned == ["real.jpg"]

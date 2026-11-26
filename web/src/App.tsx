@@ -16,6 +16,17 @@ type StepKey = typeof STEPS[number]['key']
 
 const DIM_KEYS = ['technical', 'perceptual', 'composition', 'aesthetic'] as const
 
+const STAGE_LABELS: Record<string, string> = {
+  scan: '扫描文件', analyze: '本地评分', fuse: '融合去重',
+  llm: '大模型点评', export: '导出', done: '完成', error: '出错',
+}
+
+/** 源目录未显式指定目标时，默认输出到源目录下的 like/。 */
+function likeDirOf(source?: string | null): string {
+  if (!source) return ''
+  return `${source.replace(/[\\/]+$/, '')}\\like`
+}
+
 export default function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>('light')
   const [step, setStep] = useState<StepKey>('setup')
@@ -37,6 +48,8 @@ export default function App() {
   const [plan, setPlan] = useState<ExportPlanResponse | null>(null)
   const [busy, setBusy] = useState(false)
   const toastTimer = useRef<number | null>(null)
+  const wasRunning = useRef(false)
+  const effectiveTarget = cfg?.target_dir || likeDirOf(cfg?.source_dir) || cfg?.default_target_dir || ''
 
   const notify = useCallback((text: string, kind: 'ok' | 'error' = 'ok') => {
     setToast({ text, kind })
@@ -62,12 +75,6 @@ export default function App() {
     return () => window.clearInterval(t)
   }, [])
 
-  // 任务完成后刷新状态
-  useEffect(() => {
-    if (job.running) return
-    api.getStatus().then(setStatus).catch(() => {})
-  }, [job.running, job.stage])
-
   // 拉取照片列表
   const refreshPhotos = useCallback(async () => {
     try {
@@ -84,6 +91,20 @@ export default function App() {
   }, [filterCat, minScore, notify])
 
   useEffect(() => { refreshPhotos() }, [refreshPhotos])
+
+  // 任务进行中刷新照片列表；完成后刷新状态并提示结果
+  useEffect(() => {
+    if (job.running && (job.stage === 'scan' || job.stage === 'analyze')) {
+      refreshPhotos()
+    }
+    if (wasRunning.current && !job.running) {
+      refreshPhotos()
+      api.getStatus().then(setStatus).catch(() => {})
+      if (job.stage === 'error') notify(`处理失败：${job.detail}`, 'error')
+      else if (job.stage === 'done') notify('扫描与评分完成')
+    }
+    wasRunning.current = job.running
+  }, [job.running, job.stage, job.done, job.detail, refreshPhotos, notify])
 
   // 选中照片后加载详情
   useEffect(() => {
@@ -129,7 +150,7 @@ export default function App() {
       setBusy(true)
       await api.setConfig({
         source_dir: cfg?.source_dir,
-        target_dir: cfg?.target_dir,
+        target_dir: effectiveTarget,
         copy_mode: cfg?.copy_mode,
         use_llm: cfg?.use_llm,
         llm_base_url: cfg?.llm_base_url,
@@ -208,6 +229,10 @@ export default function App() {
   }, [photos])
 
   const progressPct = job.total ? Math.round((job.done / job.total) * 100) : 0
+  const lastResult = useMemo<Record<string, any> | null>(() => {
+    if (!job.detail || !job.detail.startsWith('{')) return null
+    try { return JSON.parse(job.detail) } catch { return null }
+  }, [job.detail])
 
   return (
     <div className="app">
@@ -288,6 +313,7 @@ export default function App() {
                   <button className="btn btn-sm" onClick={async () => {
                     const p = await pickFolder()
                     if (p) setCfg((c) => c ? { ...c, source_dir: p } : c)
+                    else notify('未能打开目录选择窗口', 'error')
                   }}>浏览</button>
                 </div>
               </div>
@@ -296,12 +322,13 @@ export default function App() {
                 <div className="path-row">
                   <input
                     id="dst" className="path-input"
-                    value={cfg?.target_dir || cfg?.default_target_dir || ''}
+                    value={effectiveTarget}
                     onChange={(e) => setCfg((c) => c ? { ...c, target_dir: e.target.value } : c)}
                   />
                   <button className="btn btn-sm" onClick={async () => {
                     const p = await pickFolder()
                     if (p) setCfg((c) => c ? { ...c, target_dir: p } : c)
+                    else notify('未能打开目录选择窗口', 'error')
                   }}>浏览</button>
                 </div>
               </div>
@@ -368,10 +395,22 @@ export default function App() {
               <div className="progress-line">
                 <div className="progress"><i style={{ width: `${progressPct}%` }} /></div>
                 <span className="progress-txt">
-                  {job.stage} {job.done}/{job.total} {progressPct}%
+                  {STAGE_LABELS[job.stage] || job.stage} {job.done}/{job.total} {progressPct}%
+                  {job.detail ? ` · ${job.detail}` : ''}
                 </span>
                 <button className="btn btn-sm" onClick={() => api.stop()}>中止</button>
               </div>
+            )}
+
+            {!job.running && job.stage === 'done' && lastResult && (
+              <div className="done-strip">
+                完成：扫描 {lastResult.scanned ?? 0} 张 · 评分 {lastResult.scored ?? 0} 张 ·
+                分类 {lastResult.classified ?? 0} 张 · 相似组 {lastResult.groups ?? 0} ·
+                用时 {Number(lastResult.elapsed || 0).toFixed(1)}s
+              </div>
+            )}
+            {!job.running && job.stage === 'error' && (
+              <div className="error-strip">处理失败：{job.detail}</div>
             )}
 
             <div className="control-row" style={{ margin: '16px 0' }}>
@@ -407,7 +446,13 @@ export default function App() {
               <div className="empty">尚无照片。请在第 01 步选择源目录并点击「开始扫描」。</div>
             ) : (
               <div className="photo-grid">
-                {photos.map((p) => (
+                {photos.map((p) => {
+                  const working = job.running && job.stage === 'analyze' && job.detail === p.name
+                  const status = p.total != null
+                    ? '已评分'
+                    : working ? '评分中…'
+                      : job.running && job.stage === 'scan' ? '发现中' : '待评分'
+                  return (
                   <article
                     key={p.id}
                     className="photo"
@@ -425,6 +470,9 @@ export default function App() {
                         </span>
                       )}
                       <span className="photo-score">{p.total != null ? Math.round(p.total) : '—'}</span>
+                      <span className="photo-status" data-state={working ? 'working' : p.total != null ? 'done' : 'pending'}>
+                        {status}
+                      </span>
                     </div>
                     <div className="photo-meta">
                       <div className="photo-name" title={p.rel_path}>{p.name}</div>
@@ -438,7 +486,8 @@ export default function App() {
                       </div>
                     </div>
                   </article>
-                ))}
+                  )
+                })}
               </div>
             )}
           </section>
@@ -829,7 +878,11 @@ export default function App() {
 async function pickFolder(): Promise<string | null> {
   const pywebview = (window as any).pywebview
   if (pywebview?.api?.select_folder) {
-    return await pywebview.api.select_folder()
+    try {
+      return await pywebview.api.select_folder()
+    } catch {
+      // 桌面桥失败时再试后端接口
+    }
   }
   try {
     const r = await api.pickFolder()

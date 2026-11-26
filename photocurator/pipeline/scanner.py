@@ -358,7 +358,16 @@ class Scanner:
             raise NotADirectoryError(f"源目录不存在或不是目录：{source_root}")
 
         cache = self._load_cache(source_root)
-        files = sorted(p for p in source_root.rglob("*") if p.is_file() and is_image_file(p))
+        # 默认导出目录是源目录下的 like/，不能把它当作待筛选照片再次扫描
+        files = sorted(
+            p for p in source_root.rglob("*")
+            if p.is_file()
+            and is_image_file(p)
+            and not any(
+                parent.name == "like" and parent.parent == source_root
+                for parent in p.parents
+            )
+        )
         stats = ScanStats(total=len(files))
         self.last_stats = stats
 

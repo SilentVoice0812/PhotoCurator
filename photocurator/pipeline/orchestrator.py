@@ -141,6 +141,8 @@ class Pipeline:
         total = len(photos)
         scored = 0
         classified = 0
+        if progress:
+            progress("analyze", 0, total, "")
 
         backend = get_backend(self.cfg.device if hasattr(self.cfg, "device") else "cpu")
         model_ok = use_models and backend.available
@@ -217,7 +219,8 @@ class Pipeline:
                 # 已分类（断点续跑），计入总数便于上层展示整体覆盖率
                 classified += 1
 
-            if progress and i % 10 == 0:
+            # 每张都上报：前端据此逐张标记「评分中」，而不是每 10 张才跳一次
+            if progress:
                 progress("analyze", i, total, path.name)
 
         return scored, classified
@@ -234,6 +237,8 @@ class Pipeline:
         )
         if not photos:
             return []
+        if progress:
+            progress("fuse", 0, len(photos), "")
 
         ids = [int(r["id"]) for r in photos]
         assessments = self.db.get_assessments()

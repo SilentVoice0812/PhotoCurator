@@ -45,3 +45,30 @@ def test_legacy_pywebview_uses_start_js_api() -> None:
     start_webview(fake, "http://127.0.0.1:8760/", api)
     assert "js_api" not in fake.create_kwargs
     assert fake.start_kwargs == {"js_api": api, "debug": False}
+
+
+class _FakeDialogEnum:
+    FOLDER = 20
+
+
+class _FakeDialogWebview:
+    FileDialog = _FakeDialogEnum
+    FOLDER_DIALOG = 20
+
+
+class _FakeDialogWindow:
+    def __init__(self) -> None:
+        self.kwargs: dict = {}
+
+    def create_file_dialog(self, **kwargs):
+        self.kwargs = kwargs
+        return [r"D:\NIKON\test"]
+
+
+def test_select_folder_uses_pywebview_native_dialog() -> None:
+    api = DesktopApp()
+    window = _FakeDialogWindow()
+    api.set_window(window, _FakeDialogWebview)
+    assert api.select_folder() == r"D:\NIKON\test"
+    assert window.kwargs["dialog_type"] == 20
+    assert window.kwargs["allow_multiple"] is False

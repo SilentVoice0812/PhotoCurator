@@ -153,6 +153,8 @@ pyinstaller photocurator.spec --noconfirm --clean
   代码里惰性导入，缺失时自动降级为启发式分类，主流程不受影响。
 - 前端 `web/dist` 打进 `_internal/web/dist`，实测 `/`、`/assets/*`、`/api/*` 全部 200。
 - 数据目录默认 `~/.photocurator/`（数据库 + 缩略图 + 模型缓存），与 exe 位置解耦。
+- 「浏览」按钮调用 pywebview 原生文件夹对话框（打包版不含 tkinter）；选源目录后目标目录自动派生为 `源目录/like`，可手改。
+- 扫描/评分按**每张照片**上报进度，列表实时刷新并显示「发现中 / 评分中 / 已评分」；任务结束后显示汇总条。`source/like/` 会被扫描器跳过，避免导出结果被二次导入。
 
 ### 真实照片大模型点评实测（MiniMax-M3）
 
