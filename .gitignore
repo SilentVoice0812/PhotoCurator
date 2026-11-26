@@ -1,0 +1,49 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# 模型权重（体积大，首次启动按需下载，绝不入库）
+models/
+weights/
+*.onnx
+*.pth
+*.pt
+*.safetensors
+*.bin
+.cache/
+
+# 照片与输出（用户数据，绝不入库）
+photos/
+samples/
+like/
+output/
+thumbnails/
+*.db
+*.sqlite
+*.sqlite3
+*.csv
+*.jsonl
+
+# 缩略图缓存
+thumbs/
+
+# 密钥与本机配置
+.env
+.env.*
+config.local.*
+apikey.txt
+
+# 打包产物
+build/
+dist/
+*.spec.bak
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store
