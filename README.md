@@ -138,7 +138,21 @@ photo-curator/
 | P4 融合与去重 | 四维有区分度、连拍组只出 1 张 | ✅ 维度间相关 0.07~0.41 |
 | P5 大模型层 | JSON 合法率 100%、断网不中断 | ✅ 真实照片 19/19 成功，JSON 全部合法 |
 | P6 GUI + 导出 | 原图不被修改、无覆盖丢失 | ✅ 实测 19 张原图完好 |
-| P7 打包交付 | 纯净机器双击运行 | ⏳ 待做 |
+| P7 打包交付 | 纯净机器双击运行 | ✅ PyInstaller onedir 38 MB，exe 启动实测通过（API + 静态资源 200） |
+
+### Windows 桌面版打包
+
+```bash
+pip install pyinstaller pywebview
+pyinstaller photocurator.spec --noconfirm --clean
+# 产物：dist/PhotoCurator/  （双击 PhotoCurator.exe 即可运行）
+```
+
+- onedir 布局，`PhotoCurator.exe` 7.3 MB，整个目录 38 MB，无需安装 Python。
+- 排除了 `torch` / `open_clip` / `pyiqa` / `onnxruntime`（约 700 MB）——它们是可选模型层，
+  代码里惰性导入，缺失时自动降级为启发式分类，主流程不受影响。
+- 前端 `web/dist` 打进 `_internal/web/dist`，实测 `/`、`/assets/*`、`/api/*` 全部 200。
+- 数据目录默认 `~/.photocurator/`（数据库 + 缩略图 + 模型缓存），与 exe 位置解耦。
 
 ### 真实照片大模型点评实测（MiniMax-M3）
 
