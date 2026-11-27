@@ -13,7 +13,7 @@ import json
 from typing import Any
 
 #: Prompt 版本号（参与缓存 key，改 Prompt 必须递增）
-PROMPT_VERSION = "review-v2"
+PROMPT_VERSION = "review-v3"
 
 #: 期望的输出 JSON Schema（用于文档与校验；Provider 层用宽松解析兜底）
 REVIEW_SCHEMA: dict[str, Any] = {
@@ -21,7 +21,7 @@ REVIEW_SCHEMA: dict[str, Any] = {
     "properties": {
         "category": {
             "type": "string",
-            "enum": ["landscape", "portrait", "cos", "street", "architecture", "night", "macro", "vehicle", "general"],
+            "enum": ["landscape", "portrait", "cos", "street", "architecture", "night", "macro", "flower", "vehicle", "general"],
             "description": "照片题材类别",
         },
         "dimensions": {
@@ -68,7 +68,7 @@ REVIEW_SCHEMA: dict[str, Any] = {
 REVIEW_PROMPT = """你是一位资深摄影评审兼后期指导。请评审这张照片。
 
 要求：
-1. 先判断题材类别，从以下之一选择：landscape(风景)、portrait(人像)、cos(Cos照)、street(街拍)、architecture(建筑)、night(夜景)、macro(微距)、vehicle(车辆)、general(通用)。
+1. 先判断题材类别，从以下之一选择：landscape(风景)、portrait(人像)、cos(Cos照)、street(街拍)、architecture(建筑)、night(夜景)、macro(微距)、flower(花草)、vehicle(车辆)、general(通用)。注意：花瓣、花丛的橙红/粉色不等于肤色，只有画面中确实有人脸/人物时才选 portrait 或 cos。
 2. 对四个维度各给 0~100 的整数分：
    - technical 技术：合焦是否准确、曝光是否正确、有无明显噪点、色温是否准确
    - perceptual 画质：整体清晰度、细节层次、压缩与画质损失

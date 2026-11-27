@@ -36,6 +36,8 @@ export default function App() {
   const [photoTotal, setPhotoTotal] = useState(0)
   const [detail, setDetail] = useState<PhotoDetail | null>(null)
   const [selected, setSelected] = useState<Set<number>>(new Set())
+  const [activeId, setActiveId] = useState<number | null>(null)
+  const [exportMode, setExportMode] = useState<'threshold' | 'selected'>('threshold')
   const [excluded, setExcluded] = useState<Set<number>>(new Set())
   const [filterCat, setFilterCat] = useState<string>('')
   const [minScore, setMinScore] = useState(0)
@@ -106,27 +108,30 @@ export default function App() {
     wasRunning.current = job.running
   }, [job.running, job.stage, job.done, job.detail, refreshPhotos, notify])
 
-  // 选中照片后加载详情
+  // 详情面板跟随「最后勾选的一张」；取消勾选后回退到上一个勾选的
   useEffect(() => {
-    const first = selected.values().next().value as number | undefined
-    if (first == null) { setDetail(null); return }
-    api.getPhoto(first).then(setDetail).catch(() => setDetail(null))
-  }, [selected])
+    if (activeId == null) { setDetail(null); return }
+    let alive = true
+    api.getPhoto(activeId).then((d) => { if (alive) setDetail(d) }).catch(() => { if (alive) setDetail(null) })
+    return () => { alive = false }
+  }, [activeId])
 
   // 手动覆写后刷新
   const reloadDetail = useCallback(async () => {
-    const first = selected.values().next().value as number | undefined
-    if (first == null) return
-    const d = await api.getPhoto(first)
+    if (activeId == null) return
+    const d = await api.getPhoto(activeId)
     setDetail(d)
     refreshPhotos()
-  }, [selected, refreshPhotos])
+  }, [activeId, refreshPhotos])
 
   const toggleSelect = (id: number) => {
     setSelected((prev) => {
       const next = new Set(prev)
       if (next.has(id)) next.delete(id)
       else next.add(id)
+      // Set 保持插入顺序：最后添加的在末尾；删除后回退到倒数第二张
+      const ids = Array.from(next)
+      setActiveId(ids.length ? ids[ids.length - 1] : null)
       return next
     })
   }
@@ -186,9 +191,10 @@ export default function App() {
       const p = await api.exportPlan({
         target_dir: cfg?.target_dir || undefined,
         mode: cfg?.copy_mode,
-        min_score: threshold,
-        selected_ids: selected.size ? Array.from(selected) : undefined,
-        keep_only_best_in_group: selected.size === 0,
+        min_score: exportMode === 'threshold' ? threshold : undefined,
+        selected_ids: exportMode === 'selected' ? Array.from(selected) : undefined,
+        // 按勾选导出时尊重用户逐张选择，不再做连拍组自动去重
+        keep_only_best_in_group: exportMode === 'threshold',
       })
       setPlan(p)
       setShowExport(true)
@@ -204,9 +210,9 @@ export default function App() {
       const r = await api.exportRun({
         target_dir: plan.target_dir!,
         mode: plan.mode,
-        min_score: threshold,
-        selected_ids: selected.size ? Array.from(selected) : undefined,
-        keep_only_best_in_group: selected.size === 0,
+        min_score: exportMode === 'threshold' ? threshold : undefined,
+        selected_ids: exportMode === 'selected' ? Array.from(selected) : undefined,
+        keep_only_best_in_group: exportMode === 'threshold',
       })
       notify(`导出完成：${r.copied + r.moved} 张${r.failed ? `，${r.failed} 失败` : ''}`)
       setShowExport(false)
@@ -527,20 +533,36 @@ export default function App() {
               <span className="sec-note">先 dry-run 预览，再执行</span>
             </div>
             <div className="control-row">
-              <label className="field-label" style={{ margin: 0 }}>入选阈值</label>
-              <input
-                type="range" min={0} max={100} value={threshold}
-                onChange={(e) => setThreshold(Number(e.target.value))}
-                style={{ width: 180 }}
-              />
-              <span className="progress-txt">{threshold} 分</span>
+              <div className="export-mode">
+                <button
+                  className="chip" aria-pressed={exportMode === 'threshold'}
+                  onClick={() => setExportMode('threshold')}
+                >按分数阈值</button>
+                <button
+                  className="chip" aria-pressed={exportMode === 'selected'}
+                  disabled={selected.size === 0}
+                  onClick={() => setExportMode('selected')}
+                >按勾选照片 ({selected.size})</button>
+              </div>
               <button className="btn btn-primary" onClick={openExport} style={{ marginLeft: 'auto' }}>
                 预览导出清单
               </button>
             </div>
+            {exportMode === 'threshold' ? (
+              <div className="control-row" style={{ marginTop: 12 }}>
+                <label className="field-label" style={{ margin: 0 }}>入选阈值</label>
+                <input
+                  type="range" min={0} max={100} value={threshold}
+                  onChange={(e) => setThreshold(Number(e.target.value))}
+                  style={{ width: 180 }}
+                />
+                <span className="progress-txt">{threshold} 分</span>
+              </div>
+            ) : null}
             <p className="hint" style={{ marginTop: 12 }}>
-              已手动选中 <strong>{selected.size}</strong> 张；
-              未选中时导出全部达到阈值的照片。连拍组默认只导出组内最优的一张。
+              {exportMode === 'threshold'
+                ? '导出全部达到阈值的照片；连拍组默认只导出组内最优的一张。'
+                : `只导出已勾选的 ${selected.size} 张（不受分数阈值和连拍组去重限制，人工排除的除外）。`}
             </p>
           </section>
         </main>

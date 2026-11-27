@@ -33,12 +33,13 @@
 | pyiqa `topiq_nr` | [chaofengc/IQA-PyTorch](https://github.com/chaofengc/IQA-PyTorch) | ~120 MB | **需逐个核对** | ⚠️ | 可选；商用前需核对具体权重许可 |
 | pyiqa `clipiqa+` | 同上 | ~600 MB | **需逐个核对** | ⚠️ | 同上 |
 | pyiqa `nima` | 同上 | ~90 MB | **需逐个核对** | ⚠️ | 同上 |
+| YuNet `face_detection_yunet_2023mar` | [opencv/opencv_zoo](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) | 228 KB | Apache-2.0 | ✅ | 随仓库分发（`photocurator/assets/`），随安装包打包，无需联网 |
 
 ### 3.1 明确规避的受限权重
 
 | 权重 | 原因 | 本项目处理 |
 |---|---|---|
-| InsightFace `buffalo_l` | 仅限非商业研究 | **不引入**。首版不含人脸检测（见方案 P8） |
+| InsightFace `buffalo_l` | 仅限非商业研究 | **不引入**。改用 Apache-2.0 的 OpenCV Zoo YuNet 做有无人脸的硬门控（见方案 P8） |
 | Facet 默认权重集 | 部分为 CC BY-NC-SA / 研究专用 | **不引入**，仅借鉴其「分类加权评分」设计思路 |
 | `improved-aesthetic-predictor` 裸 `.pth` | 2023 年后停更、无版本管理 | **不引入**，改用 pyiqa 内置权重 |
 
@@ -67,3 +68,4 @@
 | 日期 | 变更 |
 |---|---|
 | 2026-11-26 | 建立初版清单；CLIP ViT-B/32 纳入；pyiqa 权重许可待商用前核对 |
+| 2026-11-27 | 新增 YuNet 人脸检测模型（Apache-2.0，228 KB，随包分发），用于阻止花瓣/晚霞被误判人像；明确不引入需授权的 InsightFace，改用 OpenCV Zoo 开源模型 |

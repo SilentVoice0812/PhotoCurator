@@ -16,6 +16,8 @@ block_cipher = None
 datas = collect_data_files('photocurator')
 datas += [
     ('web/dist', 'web/dist'),
+    # OpenCV Zoo YuNet 人脸检测模型：阻止花瓣/晚霞被当成肤色误判成人像
+    ('photocurator/assets/*.onnx', 'photocurator/assets'),
 ]
 
 # 动态导入的隐藏模块（uvicorn / pydantic / pywebview 的插件式导入）

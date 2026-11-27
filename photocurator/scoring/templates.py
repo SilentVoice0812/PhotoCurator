@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-TEMPLATE_VERSION = "T-v2"
+TEMPLATE_VERSION = "T-v3"
 
 #: 四个评分维度
 DIMENSIONS: tuple[str, ...] = ("technical", "perceptual", "composition", "aesthetic")
@@ -80,6 +80,9 @@ TEMPLATES: dict[str, CategoryTemplate] = {
     "macro": _tpl("macro", "微距", 40, 20, 20, 20,
                   focus=("景深内合焦面积", "细节放大表现"),
                   hints=("主体是否落在景深内", "放大后细节是否可用")),
+    "flower": _tpl("flower", "花草", 32, 22, 23, 23,
+                   focus=("花瓣合焦", "背景虚化", "花色还原"),
+                   hints=("花蕊是否实焦", "高光花瓣是否过曝", "背景虚化是否干净")),
     "vehicle": _tpl("vehicle", "车辆", 30, 20, 25, 25,
                     focus=("车身线条", "反光控制", "主体清晰度"),
                     hints=("检查车身反光是否过曝", "主体是否落在景深内")),
@@ -99,7 +102,8 @@ CLASS_PROMPTS: dict[str, str] = {
     "street": "a candid street photograph of everyday life in a city, pedestrians and shops, documentary photography",
     "architecture": "an architectural photograph of buildings and geometric structures, facade with windows",
     "night": "a night photograph of a city at night, dark scene lit by neon signs and street lamps",
-    "macro": "an extreme macro photograph of a single insect or flower petal filling the whole frame with microscopic detail",
+    "macro": "an extreme macro photograph of a single insect or small object filling the whole frame with microscopic detail",
+    "flower": "a photograph of flowers blooming on a plant, colorful petals and green leaves, floral close-up in a garden",
     "vehicle": "an automotive photograph of a car or motorcycle, vehicle with wheels, car showroom or road scene, clear body shape",
 }
 
@@ -114,6 +118,7 @@ CLASS_NEGATIVE_PROMPTS: dict[str, str] = {
     "architecture": "a person close-up, a nature landscape, food photography, a pet portrait",
     "night": "a daytime outdoor scene, a bright studio photograph, a plain wall",
     "macro": "a wide-angle landscape, a full-body photo, a distant subject, a plain wall",
+    "flower": "a portrait of a person, a car, a building facade, a sunset sky, a screenshot",
     "vehicle": "a person portrait, a building facade, a landscape panorama, a flower close-up",
 }
 

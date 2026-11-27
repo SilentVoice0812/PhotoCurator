@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,10 +31,89 @@ from .templates import (
 
 log = logging.getLogger(__name__)
 
-CLASSIFIER_VERSION = "CLIP-v2"
+CLASSIFIER_VERSION = "CLIP-v3"
 
 #: 分类器判定置信度低于此值时，标记为「待确认」，不强行归类
 LOW_CONFIDENCE = 0.35
+
+#: OpenCV Zoo 的 YuNet 人脸检测模型（Apache-2.0，228 KB，随包分发）。
+#: 来源：https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet
+#: 用途：花瓣/肤色同色时，避免把花卉误判成人像；仅做「有没有人脸」的硬门控。
+YUNET_MODEL = "face_detection_yunet_2023mar.onnx"
+_FACE_LOCAL = threading.local()
+
+
+def _yunet_path() -> Path | None:
+    """开发目录与 PyInstaller 冻结目录都能找到模型。"""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "photocurator" / "assets" / YUNET_MODEL)
+    candidates.append(Path(__file__).resolve().parents[1] / "assets" / YUNET_MODEL)
+    for p in candidates:
+        if p.exists():
+            return p
+    return None
+
+
+def _face_detector():
+    """每线程一个检测器（OpenCV DNN 对象非线程安全），缺模型时优雅降级。"""
+    det = getattr(_FACE_LOCAL, "det", None)
+    if det is not None:
+        return det
+    path = _yunet_path()
+    if path is None:
+        return None
+    try:
+        import cv2
+
+        if not hasattr(cv2, "FaceDetectorYN"):
+            return None
+        det = cv2.FaceDetectorYN.create(
+            str(path), "", (320, 320), score_threshold=0.7,
+            nms_threshold=0.3, top_k=100,
+        )
+        _FACE_LOCAL.det = det
+        return det
+    except Exception as exc:
+        log.warning("YuNet 人脸检测不可用：%s", exc)
+        return None
+
+
+def count_faces(image: Image.Image | "np.ndarray") -> int:
+    """在 OpenCV 缩放到长边 640 的图上统计人脸数；无模型/异常时返回 0。
+
+    YuNet 对插值方式敏感：PIL.LANCZOS 与 cv2.INTER_LINEAR 的 1px 差异就可能
+    让人脸漏检，所以这里统一用 cv2 的缩放路径。
+    """
+    det = _face_detector()
+    if det is None:
+        return 0
+    try:
+        import cv2
+
+        # PIL 与 OpenCV 的 JPEG 解码差异足以让 YuNet 漏检；
+        # 有文件路径时统一走 cv2.imdecode，保证与 OpenCV Zoo 的推理前处理一致。
+        filename = getattr(image, "filename", None)
+        bgr = None
+        if filename:
+            try:
+                bgr = cv2.imdecode(np.fromfile(str(filename), dtype=np.uint8), cv2.IMREAD_COLOR)
+            except Exception:
+                bgr = None
+        if bgr is None:
+            rgb = np.asarray(image.convert("RGB")) if isinstance(image, Image.Image) else np.asarray(image)
+            bgr = cv2.cvtColor(rgb.astype(np.uint8), cv2.COLOR_RGB2BGR)
+        h, w = bgr.shape[:2]
+        scale = min(1.0, 640.0 / max(h, w))
+        if scale < 1.0:
+            bgr = cv2.resize(bgr, (max(1, int(w * scale)), max(1, int(h * scale))),
+                             interpolation=cv2.INTER_LINEAR)
+        det.setInputSize((bgr.shape[1], bgr.shape[0]))
+        _, faces = det.detect(bgr)
+        return 0 if faces is None else int(len(faces))
+    except Exception:
+        return 0
 
 
 @dataclass(slots=True)
@@ -43,6 +123,9 @@ class ClassificationResult:
     categories: list[tuple[str, float]] = field(default_factory=list)
     backend: str = "heuristic"
     error: str | None = None
+    #: YuNet 检出的人脸数：0 表示「没有真实人脸」，用于压掉花瓣/肤色同色误判
+    face_count: int = 0
+    face_support: bool = False
 
     @property
     def primary(self) -> str:
@@ -57,6 +140,7 @@ class ClassificationResult:
             "categories": self.categories,
             "backend": self.backend,
             "error": self.error,
+            "face_count": self.face_count,
             "primary": self.primary,
             "confidence": self.confidence,
         }
@@ -81,6 +165,10 @@ class VisualFeatures:
     green_ratio: float
     dark_ratio: float
     highlight_ratio: float
+    face_count: int
+    #: YuNet 检出人脸，或肤色像素构成居中的单一椭圆块（合成/低清人像兜底）
+    face_support: bool
+    petal_ratio: float
 
 
 def extract_features(img: Image.Image) -> VisualFeatures:
@@ -131,6 +219,35 @@ def extract_features(img: Image.Image) -> VisualFeatures:
     dark_ratio = float(np.count_nonzero(gray <= 40) / gray.size)
     highlight_ratio = float(np.count_nonzero(gray >= 245) / gray.size)
 
+    # 真实人脸（YuNet，OpenCV Zoo）：花瓣/橙红物体与肤色同色时，
+    # YCrCb 肤色检测会误报，用人脸检测做硬门控。
+    face_count = count_faces(img)
+    face_support = face_count > 0
+    if not face_support and skin_ratio > 0.05:
+        # 低清/合成人像 YuNet 可能检不出，但肤色会形成一个居中的大椭圆连通块；
+        # 花瓣通常是多个小块或细长色带，不会同时满足这些几何条件。
+        n_comp, labels, stats, centroids = cv2.connectedComponentsWithStats(skin, 8)
+        if n_comp > 1:
+            areas = stats[1:, cv2.CC_STAT_AREA]
+            idx = int(np.argmax(areas)) + 1
+            bw = int(stats[idx, cv2.CC_STAT_WIDTH])
+            bh = int(stats[idx, cv2.CC_STAT_HEIGHT])
+            cx = float(centroids[idx, 0]) / arr.shape[1]
+            cy = float(centroids[idx, 1]) / arr.shape[0]
+            face_support = bool(
+                areas[idx - 1] > 0.006 * skin.size
+                and areas[idx - 1] > 0.60 * np.count_nonzero(skin)
+                and 0.55 < bw / max(bh, 1) < 1.70
+                and 0.20 < cx < 0.80 and 0.10 < cy < 0.70
+            )
+
+    # 花瓣色占比：粉/红/橙黄的高饱和像素。花草规则只在无人脸时生效。
+    hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    petal = (
+        (((hue >= 150) | (hue <= 25)) & (sat > 50) & (val > 100))
+    )
+    petal_ratio = float(np.count_nonzero(petal) / petal.size)
+
     # 人脸粗判：肤色占比适中 + 中部集中 + 边缘密度低
     face_like = float(np.clip(skin_ratio * 3.0, 0.0, 1.0))
 
@@ -147,6 +264,9 @@ def extract_features(img: Image.Image) -> VisualFeatures:
         green_ratio=green_ratio,
         dark_ratio=dark_ratio,
         highlight_ratio=highlight_ratio,
+        face_count=face_count,
+        face_support=face_support,
+        petal_ratio=petal_ratio,
     )
 
 
@@ -155,9 +275,16 @@ def heuristic_classify(img: Image.Image) -> ClassificationResult:
     f = extract_features(img)
     scores: dict[str, float] = {}
 
+    # 肤色证据必须有人脸支撑：橙红花瓣、晚霞、车身反光都会落入 YCrCb 肤色区间。
+    skin = f.skin_ratio if f.face_support else min(f.skin_ratio, 0.015)
     # 人像 / cos：肤色占比是主信号
-    scores["portrait"] = 0.25 + f.skin_ratio * 3.2 + f.face_like * 0.35
-    scores["cos"] = 0.12 + f.skin_ratio * 2.0 + f.saturation * 0.5 + f.contrast * 0.3
+    scores["portrait"] = 0.25 + skin * 3.2 + f.face_like * 0.35
+    scores["cos"] = 0.12 + skin * 2.0 + f.saturation * 0.5 + f.contrast * 0.3
+    # 花草：花瓣色 + 绿色背景 + 无人脸
+    scores["flower"] = (
+        0.02 + f.petal_ratio * 1.8 + f.green_ratio * 0.35
+        + (0.25 if f.face_count == 0 else 0.0)
+    )
     # 风景：天空 + 绿色 + 高饱和 + 中低细节密度
     scores["landscape"] = 0.10 + f.sky_ratio * 1.5 + f.green_ratio * 1.2 + f.saturation * 0.6
     # 建筑：低饱和 + 高边缘密度（直线结构）+ 少天空
@@ -185,7 +312,7 @@ def heuristic_classify(img: Image.Image) -> ClassificationResult:
     # 4) architecture：边缘密度极高（规则矩形网格）+ 天空占比高
     #    判据：边缘密度 > 0.10 且 肤色占比低
 
-    skin_high = f.skin_ratio > 0.10
+    skin_high = skin > 0.10
     saturated = f.saturation > 0.42
     contrasty = f.contrast > 0.38
     # 边缘密度是区分「特写主体」与「场景」的关键：
@@ -203,7 +330,7 @@ def heuristic_classify(img: Image.Image) -> ClassificationResult:
         scores["street"] -= 0.45
 
     # 2) cos：人脸 + 高饱和 + 强反差 + 暖色调（棚拍妆造特征）
-    if skin_high and saturated and contrasty and f.warm_ratio > 0.25:
+    if f.face_support and skin_high and saturated and contrasty and f.warm_ratio > 0.25:
         scores["cos"] += 1.30
         scores["portrait"] -= 0.75
         scores["general"] -= 0.30
@@ -248,6 +375,15 @@ def heuristic_classify(img: Image.Image) -> ClassificationResult:
         scores["portrait"] += 0.35
         scores["macro"] -= 0.40
 
+    # 9) 花草：花瓣色块 + 绿色背景 + 无人脸。
+    #    橙红玫瑰在 YCrCb 里几乎全是「肤色」，所以必须先由 YuNet 确认没有人脸。
+    if f.face_count == 0 and f.petal_ratio > 0.04 and f.green_ratio > 0.15:
+        scores["flower"] += 1.05
+        scores["portrait"] -= 1.20
+        scores["cos"] -= 1.20
+        scores["architecture"] -= 0.35
+        scores["street"] -= 0.25
+
     # 归一化成概率
     arr = np.array(list(scores.values()), dtype=np.float64)
     arr = arr - arr.min() + 1e-6
@@ -270,7 +406,10 @@ def heuristic_classify(img: Image.Image) -> ClassificationResult:
     if top[0][1] < LOW_CONFIDENCE:
         top = [("general", 1.0 - top[0][1]), top[0]]
 
-    return ClassificationResult(categories=top, backend="heuristic")
+    return ClassificationResult(
+        categories=top, backend="heuristic",
+        face_count=f.face_count, face_support=f.face_support,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -489,9 +628,25 @@ def classify_image(img: Image.Image, prefer_clip: bool = True) -> Classification
     clip_cat, clip_conf = clip_res.categories[0]
     heur_cat, heur_conf = heuristic.categories[0]
 
+    # 硬证据优先：YuNet 没检出人脸，就不允许 CLIP 把花瓣/晚霞判成人像或 Cos。
+    if not heuristic.face_support and clip_cat in ("portrait", "cos") and heur_cat != clip_cat:
+        return ClassificationResult(
+            categories=[(heur_cat, max(heur_conf, 0.55))] + heuristic.categories[1:],
+            backend="clip+heuristic", face_count=0,
+        )
+    # 花草证据明确时，优先于 CLIP 的相近题材（macro/landscape/architecture）。
+    if heur_cat == "flower" and clip_cat in ("macro", "landscape", "architecture", "portrait", "cos"):
+        return ClassificationResult(
+            categories=[(heur_cat, max(heur_conf, 0.60))] + heuristic.categories[1:],
+            backend="clip+heuristic", face_count=heuristic.face_count,
+        )
+
     # CLIP 很有把握 → 直接采信
     if clip_conf >= 0.50:
-        return ClassificationResult(categories=clip_res.categories, backend="clip+heuristic")
+        return ClassificationResult(
+            categories=clip_res.categories, backend="clip+heuristic",
+            face_count=heuristic.face_count,
+        )
 
     # 两者一致 → 互相印证，置信度取较高者
     if clip_cat == heur_cat:

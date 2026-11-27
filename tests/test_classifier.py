@@ -12,6 +12,7 @@ from PIL import Image, ImageDraw
 
 from photocurator.scoring.classifier import (
     ClassificationResult,
+    _yunet_path,
     classify_image,
     classifier_status,
     extract_features,
@@ -122,3 +123,35 @@ def test_tiny_image_does_not_crash() -> None:
     img = Image.new("RGB", (8, 8), (10, 20, 30))
     r = heuristic_classify(img)
     assert r.categories
+
+
+def make_flower() -> Image.Image:
+    """绿背景 + 橙红花冠：YCrCb 会把花瓣当成肤色，但没有真实人脸。"""
+    img = Image.new("RGB", (640, 480), (42, 96, 38))
+    d = ImageDraw.Draw(img)
+    d.ellipse([250, 150, 390, 290], fill=(242, 92, 42))
+    d.ellipse([290, 190, 350, 250], fill=(255, 140, 70))
+    return img
+
+
+def test_yunet_model_is_bundled() -> None:
+    """人脸检测模型必须随源码/安装包存在，否则打包版花瓣会继续误判人像。"""
+    path = _yunet_path()
+    assert path is not None and path.exists(), f"YuNet 模型缺失：{path}"
+    assert path.stat().st_size > 100_000
+
+
+def test_flower_is_not_portrait() -> None:
+    """关键回归：橙色花瓣（与肤色同色）应判为花草，不能判成人像。"""
+    img = make_flower()
+    f = extract_features(img)
+    assert f.face_count == 0
+    assert f.petal_ratio > 0.04
+    r = heuristic_classify(img)
+    assert r.primary == "flower", f"实际 {r.primary}（{r.categories[:2]}）"
+
+
+def test_flower_category_has_template_and_clip_prompt() -> None:
+    """新增花草后，评分模板与 CLIP 提示必须同步。"""
+    assert "flower" in TEMPLATES
+    assert "flower" in CLASS_PROMPTS
