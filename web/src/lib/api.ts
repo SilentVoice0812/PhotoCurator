@@ -66,7 +66,7 @@ export interface TemplateInfo { label: string; weights: Record<string, number>; 
 export interface AppConfig {
   source_dir: string | null
   target_dir: string | null
-  default_target_dir: string
+  default_target_dir: string | null
   copy_mode: string
   use_models: boolean
   use_llm: boolean

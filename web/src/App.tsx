@@ -26,6 +26,18 @@ function likeDirOf(source?: string | null): string {
   return `${source.replace(/[\\/]+$/, '')}\\like`
 }
 
+/** 可筛选的图片格式（与扫描器支持的扩展名一致）。 */
+const FORMAT_OPTIONS = [
+  { value: 'jpg', label: 'JPG' },
+  { value: 'jpeg', label: 'JPEG' },
+  { value: 'png', label: 'PNG' },
+  { value: 'heic', label: 'HEIC' },
+  { value: 'webp', label: 'WebP' },
+  { value: 'tif', label: 'TIFF' },
+  { value: 'bmp', label: 'BMP' },
+  { value: 'raw', label: 'RAW' },
+]
+
 export default function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>('light')
   const [step, setStep] = useState<StepKey>('setup')
@@ -49,6 +61,11 @@ export default function App() {
   // 排序：字段 + 方向（asc/desc）
   const [sortBy, setSortBy] = useState<'total' | 'name' | 'size' | 'taken'>('total')
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc')
+  // 拍摄日期区间（YYYY-MM-DD）与图片格式筛选
+  const [dateFrom, setDateFrom] = useState('')
+  const [dateTo, setDateTo] = useState('')
+  const [formatFilter, setFormatFilter] = useState<string>('')
+  const [showFormatMenu, setShowFormatMenu] = useState(false)
   const [threshold, setThreshold] = useState(70)
   const [job, setJob] = useState<JobState>({ running: false, stage: '', done: 0, total: 0, detail: '' })
   const [toast, setToast] = useState<{ text: string; kind?: 'ok' | 'error' } | null>(null)
@@ -71,6 +88,7 @@ export default function App() {
   const [busy, setBusy] = useState(false)
   const toastTimer = useRef<number | null>(null)
   const wasRunning = useRef(false)
+  // 目标目录：优先用户显式设置 → 源目录下的 like/ → 空（未选源目录时）
   const effectiveTarget = cfg?.target_dir || likeDirOf(cfg?.source_dir) || cfg?.default_target_dir || ''
   /** 导出范围说明：跟随当前视图，避免用户误以为导的是当前源目录。 */
   const scopeLabel = view === 'favorite' ? '收藏' : view === 'history' ? '历史评分' : '本次扫描结果'
@@ -109,7 +127,10 @@ export default function App() {
     sort: sortBy, order: sortDir,
     category: filterCat || undefined,
     min_score: minScore > 0 ? minScore : undefined,
-  }), [view, sortBy, sortDir, filterCat, minScore])
+    date_from: dateFrom || undefined,
+    date_to: dateTo || undefined,
+    formats: formatFilter || undefined,
+  }), [view, sortBy, sortDir, filterCat, minScore, dateFrom, dateTo, formatFilter])
 
   const refreshPhotos = useCallback(async () => {
     try {
@@ -373,6 +394,9 @@ export default function App() {
         keep_only_best_in_group: exportMode === 'threshold',
         // 导出范围跟随当前视图：历史/收藏视图导出的就是那一批
         scope: view === 'source' ? 'source' : view,
+        date_from: dateFrom || undefined,
+        date_to: dateTo || undefined,
+        formats: formatFilter || undefined,
       })
       setPlan(p)
       setShowExport(true)
@@ -392,6 +416,9 @@ export default function App() {
         selected_ids: exportMode === 'selected' ? Array.from(selected) : undefined,
         keep_only_best_in_group: exportMode === 'threshold',
         scope: view === 'source' ? 'source' : view,
+        date_from: dateFrom || undefined,
+        date_to: dateTo || undefined,
+        formats: formatFilter || undefined,
       })
       notify(`导出完成：${r.copied + r.moved} 张${r.failed ? `，${r.failed} 失败` : ''}`)
       setShowExport(false)
@@ -477,8 +504,8 @@ export default function App() {
               <span className="sec-note">默认输出到源目录下的 like/</span>
             </div>
             <p className="hint">
-              选择待筛选的照片目录与输出位置。默认输出到源目录下的 <code>like/</code>；
-              复制/移动方式在第 04 步「筛选导出」中设置。
+              选择待筛选的照片目录。默认输出到源目录下的 <code>like/</code>；
+              目标目录与复制/移动方式在第 04 步「筛选导出」中设置。
             </p>
             <div className="setup-grid">
               <div>
@@ -492,21 +519,6 @@ export default function App() {
                   <button className="btn btn-sm" onClick={async () => {
                     const p = await pickFolder()
                     if (p) setCfg((c) => c ? { ...c, source_dir: p } : c)
-                    else notify('未能打开目录选择窗口', 'error')
-                  }}>浏览</button>
-                </div>
-              </div>
-              <div>
-                <label className="field-label" htmlFor="dst">目标目录</label>
-                <div className="path-row">
-                  <input
-                    id="dst" className="path-input"
-                    value={effectiveTarget}
-                    onChange={(e) => setCfg((c) => c ? { ...c, target_dir: e.target.value } : c)}
-                  />
-                  <button className="btn btn-sm" onClick={async () => {
-                    const p = await pickFolder()
-                    if (p) setCfg((c) => c ? { ...c, target_dir: p } : c)
                     else notify('未能打开目录选择窗口', 'error')
                   }}>浏览</button>
                 </div>
@@ -604,18 +616,80 @@ export default function App() {
               </div>
             </div>
 
-            <div className="control-row" style={{ marginBottom: 16 }}>
-              <label className="field-label" style={{ margin: 0 }}>最低分</label>
-              <input
-                type="range" min={0} max={100} value={minScore}
-                onChange={(e) => setMinScore(Number(e.target.value))}
-                style={{ width: 160 }}
-              />
-              <span className="progress-txt">{minScore}</span>
-              {minScore > 0 && (
-                <button className="btn btn-sm btn-quiet" onClick={() => setMinScore(0)}>清除</button>
-              )}
-              <div className="sort-bar" style={{ marginLeft: 'auto' }}>
+            <div className="filter-bar">
+              <div className="filter-group">
+                <label className="field-label" style={{ margin: 0 }}>最低分</label>
+                <input
+                  type="range" min={0} max={100} value={minScore}
+                  onChange={(e) => setMinScore(Number(e.target.value))}
+                  style={{ width: 140 }}
+                />
+                <span className="progress-txt">{minScore}</span>
+                {minScore > 0 && (
+                  <button className="btn btn-sm btn-quiet" onClick={() => setMinScore(0)}>清除</button>
+                )}
+              </div>
+
+              <div className="filter-group">
+                <label className="field-label" style={{ margin: 0 }}>拍摄日期</label>
+                <input
+                  className="path-input date-input" type="date" value={dateFrom}
+                  onChange={(e) => setDateFrom(e.target.value)}
+                  aria-label="开始日期"
+                />
+                <span className="date-sep">至</span>
+                <input
+                  className="path-input date-input" type="date" value={dateTo}
+                  onChange={(e) => setDateTo(e.target.value)}
+                  aria-label="结束日期"
+                />
+                {(dateFrom || dateTo) && (
+                  <button className="btn btn-sm btn-quiet"
+                    onClick={() => { setDateFrom(''); setDateTo('') }}>清除</button>
+                )}
+              </div>
+
+              <div className="filter-group format-group">
+                <label className="field-label" style={{ margin: 0 }}>格式</label>
+                <div className="format-menu">
+                  <button
+                    className="btn btn-sm format-trigger"
+                    onClick={() => setShowFormatMenu((v) => !v)}
+                  >{formatFilter
+                      ? formatFilter.split(',').map((f) => f.toUpperCase()).join(' / ')
+                      : '全部格式'}
+                    <span className="caret">▾</span></button>
+                  {showFormatMenu && (
+                    <>
+                      <div className="menu-backdrop" onClick={() => setShowFormatMenu(false)} />
+                      <div className="format-pop">
+                        {FORMAT_OPTIONS.map((f) => {
+                          const list = formatFilter ? formatFilter.split(',') : []
+                          const on = list.includes(f.value)
+                          return (
+                            <label key={f.value} className="format-item">
+                              <input
+                                type="checkbox" checked={on}
+                                onChange={() => {
+                                  const next = on
+                                    ? list.filter((x) => x !== f.value)
+                                    : [...list, f.value]
+                                  setFormatFilter(next.join(','))
+                                }}
+                              />
+                              <span>{f.label}</span>
+                            </label>
+                          )
+                        })}
+                        <button className="btn btn-sm btn-quiet format-clear"
+                          onClick={() => setFormatFilter('')}>全部格式</button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              <div className="sort-bar">
                 <label className="field-label" style={{ margin: 0 }}>排序</label>
                 <select
                   className="select" value={sortBy}

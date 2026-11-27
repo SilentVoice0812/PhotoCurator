@@ -108,6 +108,9 @@ class ExportPlanIn(BaseModel):
     keep_only_best_in_group: bool = True
     #: 导出范围：source（当前源目录）/ history（全库已评分）/ favorite（收藏）
     scope: str = "source"
+    date_from: str | None = None
+    date_to: str | None = None
+    formats: str | None = None
 
 
 class ExportRunIn(BaseModel):
@@ -119,6 +122,9 @@ class ExportRunIn(BaseModel):
     write_reports: bool = True
     keep_only_best_in_group: bool = True
     scope: str = "source"
+    date_from: str | None = None
+    date_to: str | None = None
+    formats: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -188,7 +194,7 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             "remember_config": bool(saved),
             "source_dir": str(c.source_dir) if c.source_dir else None,
             "target_dir": str(c.target_dir) if c.target_dir else None,
-            "default_target_dir": str(c.default_target_dir),
+            "default_target_dir": str(c.default_target_dir) if c.default_target_dir else None,
             "copy_mode": c.copy_mode,
             "use_models": c.use_models,
             "use_llm": c.use_llm,
@@ -241,7 +247,12 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             saved = load_settings(c.home)
             for k in ("source_dir", "target_dir", "copy_mode", "use_models", "use_llm",
                       "llm_base_url", "llm_model", "llm_top_n"):
-                saved[k] = str(getattr(c, k)) if k in ("source_dir", "target_dir") else getattr(c, k)
+                val = getattr(c, k)
+                # 目录为空时写 null，绝不能写字符串 "None"（那会被当成真实路径）
+                if k in ("source_dir", "target_dir"):
+                    saved[k] = str(val) if val else None
+                else:
+                    saved[k] = val
             if payload.remember_key:
                 saved["llm_api_key"] = c.llm_api_key
             save_settings(saved, c.home)
@@ -333,6 +344,9 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         sort: str = "total",
         order: str = "desc",
         scope: str = "source",
+        date_from: str | None = None,
+        date_to: str | None = None,
+        formats: str | None = None,
     ) -> dict[str, Any]:
         """照片列表。
 
@@ -368,6 +382,27 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             params.append(decision)
         if group_best_only:
             where.append("COALESCE(a.is_group_best, 1) = 1")
+        # 拍摄日期区间。EXIF 的 taken_at 形如 "2026:10:31 16:23:12"，
+        # 冒号不是 SQL 里的转义问题，但为了让字符串比较成立，
+        # 这里统一转成 "YYYY-MM-DD HH:MM:SS" 形式再比较。
+        if date_from:
+            where.append(
+                "REPLACE(SUBSTR(p.taken_at,1,10), ':', '-') >= ?"
+            )
+            params.append(date_from[:10])
+        if date_to:
+            where.append(
+                "REPLACE(SUBSTR(p.taken_at,1,10), ':', '-') <= ?"
+            )
+            params.append(date_to[:10])
+        if formats:
+            # 逗号分隔的格式列表，如 "jpg,png"
+            flist = [f.strip().lower() for f in formats.split(",") if f.strip()]
+            if flist:
+                where.append(
+                    f"LOWER(p.format) IN ({','.join('?' for _ in flist)})"
+                )
+                params.extend(flist)
         if sort == "total":
             sort_expr = "a.total"
         elif sort == "name":
@@ -698,6 +733,8 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         if source is None and payload.scope == "source":
             raise HTTPException(400, "未设置源目录")
         target = Path(payload.target_dir).expanduser() if payload.target_dir else state.cfg.default_target_dir
+        if target is None:
+            raise HTTPException(400, "未指定目标目录：请先选择源目录，或在导出区手动填写")
         mode = payload.mode or state.cfg.copy_mode
         plan = build_plan(
             state.db, source, target,
@@ -706,6 +743,9 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             min_score=payload.min_score,
             keep_only_best_in_group=payload.keep_only_best_in_group,
             scope=payload.scope,
+            date_from=payload.date_from,
+            date_to=payload.date_to,
+            formats=payload.formats,
         )
         return plan.as_dict()
 
@@ -722,6 +762,9 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             min_score=payload.min_score,
             keep_only_best_in_group=payload.keep_only_best_in_group,
             scope=payload.scope,
+            date_from=payload.date_from,
+            date_to=payload.date_to,
+            formats=payload.formats,
         )
         if not plan.items:
             raise HTTPException(400, "没有符合条件的照片")

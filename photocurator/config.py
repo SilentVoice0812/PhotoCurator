@@ -90,10 +90,13 @@ class AppConfig:
         return self.home / "models"
 
     @property
-    def default_target_dir(self) -> Path:
-        """默认输出目录：源路径下的 ``like/``（需求 1）。"""
+    def default_target_dir(self) -> Path | None:
+        """默认输出目录：源路径下的 ``like/``（需求 1）。
+
+        未选源目录时返回 None（前端显示为空而不是 "None"）。
+        """
         if self.source_dir is None:
-            return Path.cwd() / "like"
+            return None
         return Path(self.source_dir) / "like"
 
     def ensure_dirs(self) -> None:
@@ -162,14 +165,37 @@ def save_settings(values: dict[str, object], home: Path | None = None) -> Path:
     return p
 
 
+#: 历史上把 None 序列化成字符串写进了 settings.json（str(None) == "None"），
+#: 读回来会被当成真实路径，导致界面显示 "None" 且目录操作全部失败。
+_NULLISH = {"", "none", "null"}
+
+
+def _is_nullish(v: object) -> bool:
+    """判断设置值是否等价于「空」。"""
+    if v is None:
+        return True
+    if isinstance(v, str):
+        return v.strip().lower() in _NULLISH
+    return False
+
+
 def apply_settings(cfg: AppConfig, home: Path | None = None) -> AppConfig:
     """把本机设置覆盖到配置对象（环境变量里已有的 Key 优先）。"""
     for k, v in load_settings(home).items():
-        if k not in _PERSIST_KEYS or v is None:
+        if k not in _PERSIST_KEYS:
+            continue
+        if _is_nullish(v):
+            # 空值：把配置复位为 None（而不是塞进字符串 "None"）
+            if k in ("source_dir", "target_dir"):
+                setattr(cfg, k, None)
             continue
         if k == "llm_api_key" and cfg.llm_api_key:
             continue  # 环境变量优先
-        if k in ("source_dir", "target_dir") and v:
-            v = Path(str(v))
+        if k in ("source_dir", "target_dir"):
+            p = Path(str(v)).expanduser()
+            # 目录不存在（磁盘未挂载/路径写错）时按空处理，避免后续操作全部失败
+            if not p.is_dir():
+                continue
+            v = p
         setattr(cfg, k, v)
     return cfg

@@ -110,6 +110,9 @@ def build_plan(
     min_score: float | None = None,
     keep_only_best_in_group: bool = True,
     scope: str = "source",
+    date_from: str | None = None,
+    date_to: str | None = None,
+    formats: str | None = None,
 ) -> ExportPlan:
     """构建导出计划（不改动任何文件）。
 
@@ -136,6 +139,18 @@ def build_plan(
             return plan
         where.append(f"p.id IN ({','.join('?' * len(selected_ids))})")
         params.extend(int(i) for i in selected_ids)
+    # 拍摄日期区间 + 图片格式筛选（与列表接口保持同一套语义）
+    if date_from:
+        where.append("REPLACE(SUBSTR(p.taken_at,1,10), ':', '-') >= ?")
+        params.append(date_from[:10])
+    if date_to:
+        where.append("REPLACE(SUBSTR(p.taken_at,1,10), ':', '-') <= ?")
+        params.append(date_to[:10])
+    if formats:
+        flist = [f.strip().lower() for f in formats.split(",") if f.strip()]
+        if flist:
+            where.append(f"LOWER(p.format) IN ({','.join('?' for _ in flist)})")
+            params.extend(flist)
 
     rows = db.query(
         f"""

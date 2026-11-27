@@ -430,6 +430,41 @@ button { cursor: pointer; }
   padding-top: 14px; border-top: 1px solid var(--line);
 }
 
+/* ---- 筛选栏：最低分 / 日期区间 / 格式 / 排序 ---- */
+.filter-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--s4) var(--s6);
+  margin-bottom: 16px; padding: 12px 14px;
+  border: 1px solid var(--line); border-radius: var(--r);
+  background: var(--paper);
+}
+.filter-group { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.filter-group .field-label { white-space: nowrap; }
+.date-input {
+  width: 138px; height: 30px; padding: 0 8px; font-size: 12px;
+  font-family: var(--font-data); color: var(--text-1);
+}
+.date-sep { font-size: 12px; color: var(--text-3); }
+
+/* 格式下拉（多选） */
+.format-menu { position: relative; }
+.format-trigger { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.format-trigger .caret { font-size: 10px; color: var(--text-3); }
+.menu-backdrop { position: fixed; inset: 0; z-index: 40; }
+.format-pop {
+  position: absolute; z-index: 41; top: calc(100% + 6px); left: 0;
+  min-width: 132px; padding: 6px;
+  border: 1px solid var(--line); border-radius: var(--r);
+  background: var(--surface); box-shadow: var(--sh-2);
+}
+.format-item {
+  display: flex; align-items: center; gap: 8px;
+  padding: 5px 8px; border-radius: 2px; cursor: pointer;
+  font-size: 12px; color: var(--text-1);
+}
+.format-item:hover { background: var(--line-soft); }
+.format-item input { accent-color: var(--accent); }
+.format-clear { width: 100%; margin-top: 4px; justify-content: center; }
+
 /* ---- 排序栏 ---- */
 .sort-bar { display: flex; align-items: center; gap: 8px; }
 .sort-bar .select { flex: 0 0 auto; height: 30px; padding: 0 26px 0 10px; font-size: 12px; }

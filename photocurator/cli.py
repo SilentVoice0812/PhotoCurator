@@ -116,6 +116,8 @@ def cmd_export(args: argparse.Namespace) -> int:
     cfg.source_dir = Path(args.source).resolve()
     db = Database(cfg.db_path)
     target = Path(args.target).resolve() if args.target else cfg.default_target_dir
+    if target is None:
+        raise SystemExit("未指定目标目录：请用 --target 指定，或先设置源目录（默认导出到其下的 like/）")
     plan = build_plan(db, cfg.source_dir, target, mode=args.mode, min_score=args.min_score)
     print(f"dry-run：{plan.count} 张，目标 {target}（{args.mode}）")
     if args.dry_run:
