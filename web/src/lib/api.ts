@@ -160,6 +160,8 @@ export const api = {
 
   getPhoto: (id: number) => req<PhotoDetail>(`/api/photos/${id}`),
 
+  categoryCounts: () => req<Record<string, number>>('/api/category-counts'),
+
   setOverride: (payload: Record<string, unknown>) =>
     req<{ ok: boolean }>('/api/override', {
       method: 'POST', body: JSON.stringify(payload),

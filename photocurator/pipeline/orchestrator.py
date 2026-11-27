@@ -427,8 +427,12 @@ class Pipeline:
         threshold_band: float = 8.0,
         detail: str = "low",
         progress: ProgressCb | None = None,
+        photo_ids: list[int] | None = None,
     ) -> list[ReviewOutcome]:
-        """只对候选集调用大模型（Top-N + 阈值边界），避免成本失控。"""
+        """调用大模型点评：指定 ``photo_ids`` 时只点评这些照片，否则点评候选集。
+
+        详情页的「AI 点评」按钮传单张 id；批量入口仍用 Top-N + 阈值边界。
+        """
         source = Path(source).resolve()
         rows = self.db.query(
             """
@@ -442,36 +446,40 @@ class Pipeline:
         if not rows:
             return []
 
-        totals = [float(r["total"]) for r in rows]
-        if not totals:
-            return []
+        if photo_ids:
+            wanted = {int(i) for i in photo_ids}
+            candidates = [r for r in rows if int(r["id"]) in wanted]
+        else:
+            totals = [float(r["total"]) for r in rows]
+            if not totals:
+                return []
 
-        # 候选集 = Top-N ∪ 阈值边界带
-        # 排序后取前 top_n，再并入 [cutoff - band, cutoff + band] 区间内的照片。
-        # 注意：cutoff 取第 top_n 名（0-based），确保恰好 top_n 张进入候选。
-        order = sorted(range(len(rows)), key=lambda i: totals[i], reverse=True)
-        cutoff = totals[order[min(top_n, len(totals)) - 1]]
-        band_lo = cutoff - threshold_band
-        band_hi = cutoff + threshold_band
+            # 候选集 = Top-N ∪ 阈值边界带
+            # 排序后取前 top_n，再并入 [cutoff - band, cutoff + band] 区间内的照片。
+            # 注意：cutoff 取第 top_n 名（0-based），确保恰好 top_n 张进入候选。
+            order = sorted(range(len(rows)), key=lambda i: totals[i], reverse=True)
+            cutoff = totals[order[min(top_n, len(totals)) - 1]]
+            band_lo = cutoff - threshold_band
+            band_hi = cutoff + threshold_band
 
-        selected: set[int] = set(order[:top_n])
-        for i, t in enumerate(totals):
-            if band_lo <= t <= band_hi:
-                selected.add(i)
+            selected: set[int] = set(order[:top_n])
+            for i, t in enumerate(totals):
+                if band_lo <= t <= band_hi:
+                    selected.add(i)
 
-        candidates = [rows[i] for i in sorted(selected)]
-        # 组内非最优的直接排除，不浪费大模型额度。
-        # 注意三态：is_group_best = NULL 表示未分组 → 保留；
-        #                     = 0 表示组内次优 → 排除；
-        #                     = 1 表示组内最优 → 保留。
-        group_flags = {
-            int(r["photo_id"]): r["is_group_best"]
-            for r in self.db.query("SELECT photo_id, is_group_best FROM assessments")
-        }
-        candidates = [
-            r for r in candidates
-            if group_flags.get(int(r["id"])) in (None, 1)
-        ]
+            candidates = [rows[i] for i in sorted(selected)]
+            # 组内非最优的直接排除，不浪费大模型额度。
+            # 注意三态：is_group_best = NULL 表示未分组 → 保留；
+            #                     = 0 表示组内次优 → 排除；
+            #                     = 1 表示组内最优 → 保留。
+            group_flags = {
+                int(r["photo_id"]): r["is_group_best"]
+                for r in self.db.query("SELECT photo_id, is_group_best FROM assessments")
+            }
+            candidates = [
+                r for r in candidates
+                if group_flags.get(int(r["id"])) in (None, 1)
+            ]
 
         service = ReviewService(provider, self.db)
         items: list[tuple[int, str, str]] = []

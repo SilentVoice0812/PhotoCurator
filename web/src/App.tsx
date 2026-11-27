@@ -8,8 +8,7 @@ const STEPS = [
   { no: '01', key: 'setup', title: '源与目标', desc: '选择路径与输出方式' },
   { no: '02', key: 'scan', title: '扫描分类', desc: '递归扫描与题材识别' },
   { no: '03', key: 'score', title: '本地评分', desc: '四维打分与连拍去重' },
-  { no: '04', key: 'review', title: '大模型点评', desc: '语义复核与后期建议' },
-  { no: '05', key: 'export', title: '筛选导出', desc: '阈值筛选与安全落盘' },
+  { no: '04', key: 'export', title: '筛选导出', desc: '阈值筛选与安全落盘' },
 ] as const
 
 type StepKey = typeof STEPS[number]['key']
@@ -34,6 +33,7 @@ export default function App() {
   const [status, setStatus] = useState<StatusResponse | null>(null)
   const [photos, setPhotos] = useState<PhotoBrief[]>([])
   const [photoTotal, setPhotoTotal] = useState(0)
+  const [catCounts, setCatCounts] = useState<Record<string, number>>({})
   const [detail, setDetail] = useState<PhotoDetail | null>(null)
   const [selected, setSelected] = useState<Set<number>>(new Set())
   const [activeId, setActiveId] = useState<number | null>(null)
@@ -51,6 +51,8 @@ export default function App() {
   const [showInfo, setShowInfo] = useState(false)
   const [lightboxId, setLightboxId] = useState<number | null>(null)
   const [lightboxZoom, setLightboxZoom] = useState(1)
+  const [lightboxPan, setLightboxPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
+  const dragRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null)
   const [plan, setPlan] = useState<ExportPlanResponse | null>(null)
   const [busy, setBusy] = useState(false)
   const toastTimer = useRef<number | null>(null)
@@ -91,6 +93,7 @@ export default function App() {
       })
       setPhotos(r.items)
       setPhotoTotal(r.total)
+      api.categoryCounts().then(setCatCounts).catch(() => {})
     } catch (e) {
       notify(String(e), 'error')
     }
@@ -164,11 +167,32 @@ export default function App() {
 
   // 全屏预览：按当前可见列表顺序左右切换
   const lightboxIndex = lightboxId == null ? -1 : photos.findIndex((p) => p.id === lightboxId)
+  const resetView = useCallback(() => { setLightboxZoom(1); setLightboxPan({ x: 0, y: 0 }) }, [])
   const stepLightbox = (delta: number) => {
     if (lightboxIndex < 0 || photos.length === 0) return
     const next = (lightboxIndex + delta + photos.length) % photos.length
     setLightboxId(photos[next].id)
-    setLightboxZoom(1)
+    resetView()
+  }
+  const zoomAt = (factor: number, clientX?: number, clientY?: number) => {
+    setLightboxZoom((z) => {
+      const next = Math.max(0.25, Math.min(8, z * factor))
+      // 以鼠标位置为中心缩放：调整 pan 使光标下的图像点保持不动
+      if (clientX != null && clientY != null && z > 0) {
+        const rect = (document.querySelector('.lightbox-stage') as HTMLElement | null)?.getBoundingClientRect()
+        if (rect) {
+          const cx = clientX - rect.left - rect.width / 2
+          const cy = clientY - rect.top - rect.height / 2
+          setLightboxPan((p) => ({
+            x: cx - (cx - p.x) * (next / z),
+            y: cy - (cy - p.y) * (next / z),
+          }))
+        }
+      } else if (next === 1) {
+        setLightboxPan({ x: 0, y: 0 })
+      }
+      return next
+    })
   }
 
   useEffect(() => {
@@ -179,13 +203,14 @@ export default function App() {
       } else if (lightboxId != null) {
         if (e.key === 'ArrowRight') stepLightbox(1)
         if (e.key === 'ArrowLeft') stepLightbox(-1)
-        if (e.key === '+' || e.key === '=') setLightboxZoom((z) => Math.min(4, z + 0.25))
-        if (e.key === '-') setLightboxZoom((z) => Math.max(0.5, z - 0.25))
+        if (e.key === '+' || e.key === '=') zoomAt(1.2)
+        if (e.key === '-') zoomAt(1 / 1.2)
+        if (e.key === '0') resetView()
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [lightboxId, showInfo, ctxMenu, photos])
+  }, [lightboxId, showInfo, ctxMenu, photos, resetView])
 
   const startScan = async () => {
     try {
@@ -210,12 +235,22 @@ export default function App() {
     }
   }
 
-  const runReview = async () => {
+  // 详情面板的单张 AI 点评：只点评当前照片，缓存命中时不重复计费
+  const reviewOne = async (photoId: number) => {
     try {
       setBusy(true)
-      await api.review({ detail: 'low' })
-      notify('大模型点评已启动')
-      setStep('review')
+      await api.review({ photo_ids: [photoId], detail: 'low' })
+      notify('AI 点评已提交，完成后自动刷新')
+      const poll = window.setInterval(async () => {
+        try {
+          const j = await api.getProgress()
+          if (!j.running) {
+            window.clearInterval(poll)
+            reloadDetail()
+            api.getStatus().then(setStatus).catch(() => {})
+          }
+        } catch { /* 轮询失败继续等 */ }
+      }, 900)
     } catch (e) {
       notify(String(e), 'error')
     } finally {
@@ -264,12 +299,6 @@ export default function App() {
     if (!cfg || !detail?.category) return null
     return cfg.templates[detail.category] || null
   }, [cfg, detail])
-
-  const catCounts = useMemo(() => {
-    const m: Record<string, number> = {}
-    photos.forEach((p) => { if (p.category) m[p.category] = (m[p.category] || 0) + 1 })
-    return m
-  }, [photos])
 
   const progressPct = job.total ? Math.round((job.done / job.total) * 100) : 0
   const lastResult = useMemo<Record<string, any> | null>(() => {
@@ -538,37 +567,10 @@ export default function App() {
             )}
           </section>
 
-          {/* --- 04 大模型 --- */}
-          <section className="section" id="review">
-            <div className="sec-head">
-              <span className="sec-kicker">04</span>
-              <h2 className="sec-title">大模型点评</h2>
-              <span className="sec-note">
-                {status ? `${status.cost.total_tokens} tokens · ¥${status.cost.estimated_cost.toFixed(4)}` : ''}
-              </span>
-            </div>
-            <p className="hint">
-              大模型只处理 <strong>Top-N 候选 + 阈值边界</strong>，不跑全量，
-              以控制成本与耗时。离线时自动降级为「仅本地评分 + 模板化建议」。
-            </p>
-            <div className="control-row">
-              <button className="btn btn-primary" onClick={runReview} disabled={busy || !cfg?.llm_has_key}>
-                点评候选集
-              </button>
-              <label className="field-label" style={{ margin: 0 }}>Top-N</label>
-              <input
-                className="path-input" style={{ width: 70, height: 32 }}
-                type="number" min={1} max={200} value={cfg?.llm_top_n ?? 30}
-                onChange={(e) => setCfg((c) => c ? { ...c, llm_top_n: Number(e.target.value) } : c)}
-              />
-              {!cfg?.llm_has_key && <span style={{ fontSize: 12, color: 'var(--text-3)' }}>请先配置 API Key</span>}
-            </div>
-          </section>
-
-          {/* --- 05 导出 --- */}
+          {/* --- 04 导出 --- */}
           <section className="section" id="export">
             <div className="sec-head">
-              <span className="sec-kicker">05</span>
+              <span className="sec-kicker">04</span>
               <h2 className="sec-title">筛选导出</h2>
               <span className="sec-note">先 dry-run 预览，再执行</span>
             </div>
@@ -627,7 +629,15 @@ export default function App() {
                 </div>
                 <div className="insp-actions">
                   <button className="btn btn-sm" onClick={() => setShowInfo(true)}>详细信息</button>
-                  <button className="btn btn-sm btn-primary" onClick={() => { setLightboxId(detail.id); setLightboxZoom(1) }}>全屏预览</button>
+                  <button className="btn btn-sm" onClick={() => { setLightboxId(detail.id); resetView() }}>全屏预览</button>
+                  <button
+                    className="btn btn-sm btn-primary"
+                    disabled={busy || !cfg?.llm_has_key}
+                    onClick={() => reviewOne(detail.id)}
+                    title={cfg?.llm_has_key ? '用大模型点评当前这张照片' : '请先在设置中配置 API Key'}
+                  >
+                    {detail.llm_review ? '重新 AI 点评' : 'AI 点评'}
+                  </button>
                 </div>
               </div>
 
@@ -941,13 +951,10 @@ export default function App() {
           <div className="ctx-backdrop" onClick={() => setCtxMenu(null)} onContextMenu={(e) => { e.preventDefault(); setCtxMenu(null) }} />
           <div className="ctx-menu" style={{ left: ctxMenu.x, top: ctxMenu.y }}>
             <div className="ctx-title">{ctxMenu.photo.name}</div>
-            <button onClick={() => { setActiveId(ctxMenu.photo.id); setCtxMenu(null) }}>
-              查看详情 <span>评分 · 四维 · 建议</span>
-            </button>
             <button onClick={() => openInfo(ctxMenu.photo)}>
               图片详细信息 <span>拍摄参数 · 文件大小</span>
             </button>
-            <button onClick={() => { setLightboxId(ctxMenu.photo.id); setLightboxZoom(1); setCtxMenu(null) }}>
+            <button onClick={() => { setLightboxId(ctxMenu.photo.id); resetView(); setCtxMenu(null) }}>
               全屏预览原图 <span>ESC 退出 · ←→ 切换</span>
             </button>
             <div className="ctx-sep" />
@@ -1011,7 +1018,7 @@ export default function App() {
               </div>
             </div>
             <div className="modal-foot">
-              <button onClick={() => { setShowInfo(false); setLightboxId(detail.id); setLightboxZoom(1) }}>全屏预览</button>
+              <button onClick={() => { setShowInfo(false); setLightboxId(detail.id); resetView() }}>全屏预览</button>
               <button className="btn btn-primary" onClick={() => setShowInfo(false)}>关闭</button>
             </div>
           </div>
@@ -1027,24 +1034,42 @@ export default function App() {
               <span className="lightbox-count">{lightboxIndex + 1} / {photos.length}</span>
             </span>
             <div className="lightbox-actions">
-              <button onClick={() => setLightboxZoom((z) => Math.max(0.5, z - 0.25))} title="缩小">−</button>
+              <button onClick={() => zoomAt(1 / 1.2)} title="缩小">−</button>
               <span className="lightbox-zoom">{Math.round(lightboxZoom * 100)}%</span>
-              <button onClick={() => setLightboxZoom((z) => Math.min(4, z + 0.25))} title="放大">+</button>
+              <button onClick={() => zoomAt(1.2)} title="放大">+</button>
+              {lightboxZoom !== 1 && <button onClick={resetView} title="还原 (0)">⤢</button>}
               <button onClick={() => setLightboxId(null)} title="关闭 ESC">✕</button>
             </div>
           </div>
-          <div className="lightbox-stage" onClick={(e) => e.stopPropagation()}>
+          <div
+            className="lightbox-stage"
+            onClick={(e) => e.stopPropagation()}
+            onWheel={(e) => { e.preventDefault(); zoomAt(e.deltaY < 0 ? 1.12 : 1 / 1.12, e.clientX, e.clientY) }}
+            onMouseDown={(e) => {
+              if (e.button !== 0 || lightboxZoom <= 1) return
+              dragRef.current = { x: e.clientX, y: e.clientY, panX: lightboxPan.x, panY: lightboxPan.y }
+            }}
+            onMouseMove={(e) => {
+              const d = dragRef.current
+              if (!d) return
+              setLightboxPan({ x: d.panX + (e.clientX - d.x), y: d.panY + (e.clientY - d.y) })
+            }}
+            onMouseUp={() => { dragRef.current = null }}
+            onMouseLeave={() => { dragRef.current = null }}
+          >
             <button className="lightbox-nav prev" onClick={() => stepLightbox(-1)} disabled={photos.length < 2} title="上一张 ←">‹</button>
             <img
               src={`/api/preview/${lightboxId}`}
               alt="原图预览"
-              style={{ transform: `scale(${lightboxZoom})` }}
-              onClick={(e) => { e.stopPropagation(); setLightboxZoom((z) => z >= 4 ? 1 : Math.min(4, z + 0.25)) }}
+              className={lightboxZoom > 1 ? 'zoomed' : ''}
+              style={{ transform: `translate(${lightboxPan.x}px, ${lightboxPan.y}px) scale(${lightboxZoom})` }}
+              onDoubleClick={(e) => { e.stopPropagation(); resetView() }}
+              draggable={false}
             />
             <button className="lightbox-nav next" onClick={() => stepLightbox(1)} disabled={photos.length < 2} title="下一张 →">›</button>
           </div>
           <div className="lightbox-hint" onClick={(e) => e.stopPropagation()}>
-            ESC 关闭 · ← → 切换 · +/- 缩放 · 点击图片放大
+            滚轮缩放 · 放大后按住拖动 · 双击还原 · ESC 关闭 · ← → 切换
           </div>
         </div>
       )}

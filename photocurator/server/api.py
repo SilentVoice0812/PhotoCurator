@@ -370,6 +370,25 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             "items": [_photo_brief(r) for r in rows],
         }
 
+    # ---- 分类计数（不受当前过滤条件影响，供分类标签显示）----
+    @app.get("/api/category-counts")
+    def category_counts() -> dict[str, Any]:
+        where: list[str] = []
+        params: list[Any] = []
+        if state.source_root:
+            where.append("p.source_root = ?")
+            params.append(state.source_root)
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        rows = state.db.query(
+            f"""
+            SELECT a.category AS category, COUNT(*) AS n
+            FROM photos p JOIN assessments a ON a.photo_id = p.id
+            {clause} GROUP BY a.category
+            """,
+            params,
+        )
+        return {str(r["category"]): int(r["n"]) for r in rows if r["category"]}
+
     # ---- 单张详情 ----
     @app.get("/api/photos/{photo_id}")
     def get_photo(photo_id: int) -> dict[str, Any]:
@@ -565,6 +584,7 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
                     top_n=payload.top_n or state.cfg.llm_top_n,
                     detail=payload.detail,
                     progress=_progress,
+                    photo_ids=payload.photo_ids or None,
                 )
                 ok = sum(1 for o in outcomes if o.ok)
                 state.update_job(
