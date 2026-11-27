@@ -46,12 +46,19 @@ export default function App() {
   const [excluded, setExcluded] = useState<Set<number>>(new Set())
   const [filterCat, setFilterCat] = useState<string>('')
   const [minScore, setMinScore] = useState(0)
+  // 排序：字段 + 方向（asc/desc）
+  const [sortBy, setSortBy] = useState<'total' | 'name' | 'size' | 'taken'>('total')
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc')
   const [threshold, setThreshold] = useState(70)
   const [job, setJob] = useState<JobState>({ running: false, stage: '', done: 0, total: 0, detail: '' })
   const [toast, setToast] = useState<{ text: string; kind?: 'ok' | 'error' } | null>(null)
   const [showExport, setShowExport] = useState(false)
   const [showLlm, setShowLlm] = useState(false)
   const [rememberKey, setRememberKey] = useState(false)
+  // 单张 AI 点评的独立进度（与全局 job 分开：单张点评 total=1，进度条没意义，
+  // 这里用「阶段文案 + 耗时计时」来表达"正在做什么"）
+  const [reviewing, setReviewing] = useState<{ photoId: number; startedAt: number } | null>(null)
+  const [elapsed, setElapsed] = useState(0)
   const [showSpec, setShowSpec] = useState(false)
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; photo: PhotoBrief } | null>(null)
   const [showInfo, setShowInfo] = useState(false)
@@ -65,6 +72,8 @@ export default function App() {
   const toastTimer = useRef<number | null>(null)
   const wasRunning = useRef(false)
   const effectiveTarget = cfg?.target_dir || likeDirOf(cfg?.source_dir) || cfg?.default_target_dir || ''
+  /** 导出范围说明：跟随当前视图，避免用户误以为导的是当前源目录。 */
+  const scopeLabel = view === 'favorite' ? '收藏' : view === 'history' ? '历史评分' : '本次扫描结果'
 
   const notify = useCallback((text: string, kind: 'ok' | 'error' = 'ok') => {
     setToast({ text, kind })
@@ -95,42 +104,37 @@ export default function App() {
 
   // 拉取照片列表：历史/收藏视图跨目录分页，source 视图只看当前源目录。
   // 始终从第 0 页重新加载；「加载更多」单独走 loadMore 追加，避免重复渲染整页。
+  const listParams = useCallback((offset: number) => ({
+    limit: PAGE_SIZE, offset, scope: view === 'source' ? 'source' : view,
+    sort: sortBy, order: sortDir,
+    category: filterCat || undefined,
+    min_score: minScore > 0 ? minScore : undefined,
+  }), [view, sortBy, sortDir, filterCat, minScore])
+
   const refreshPhotos = useCallback(async () => {
     try {
-      const scope = view === 'source' ? 'source' : view
       setPage(0)
-      const r = await api.listPhotos({
-        limit: PAGE_SIZE, offset: 0, scope,
-        sort: view === 'source' ? 'total' : 'recent',
-        category: filterCat || undefined,
-        min_score: minScore > 0 ? minScore : undefined,
-      })
+      const r = await api.listPhotos(listParams(0))
       setPhotos(r.items)
       setPhotoTotal(r.total)
-      api.categoryCounts(scope).then(setCatCounts).catch(() => {})
+      api.categoryCounts(view === 'source' ? 'source' : view).then(setCatCounts).catch(() => {})
       api.historyStats().then(setHistStats).catch(() => {})
     } catch (e) {
       notify(String(e), 'error')
     }
-  }, [view, filterCat, minScore, notify])
+  }, [listParams, view, notify])
 
   // 加载更多：追加下一页，不重新渲染整页历史
   const loadMore = useCallback(async () => {
     try {
-      const scope = view === 'source' ? 'source' : view
       const nextPage = page + 1
-      const r = await api.listPhotos({
-        limit: PAGE_SIZE, offset: nextPage * PAGE_SIZE, scope,
-        sort: view === 'source' ? 'total' : 'recent',
-        category: filterCat || undefined,
-        min_score: minScore > 0 ? minScore : undefined,
-      })
+      const r = await api.listPhotos(listParams(nextPage * PAGE_SIZE))
       setPhotos((prev) => [...prev, ...r.items])
       setPage(nextPage)
     } catch (e) {
       notify(String(e), 'error')
     }
-  }, [view, page, filterCat, minScore, notify])
+  }, [listParams, page, notify])
 
   useEffect(() => { refreshPhotos() }, [refreshPhotos])
 
@@ -160,6 +164,15 @@ export default function App() {
     }).catch(() => { if (alive) setDetail(null) })
     return () => { alive = false }
   }, [activeId])
+
+  // 点评计时：让「已等待 N 秒」实时跳动，用户能看到程序还活着
+  useEffect(() => {
+    if (!reviewing) { setElapsed(0); return }
+    const t = window.setInterval(() => {
+      setElapsed(Math.floor((Date.now() - reviewing.startedAt) / 1000))
+    }, 500)
+    return () => window.clearInterval(t)
+  }, [reviewing])
 
   // 手动覆写后刷新
   const reloadDetail = useCallback(async () => {
@@ -310,22 +323,39 @@ export default function App() {
   }
 
   // 详情面板的单张 AI 点评：只点评当前照片，缓存命中时不重复计费
+  // 详情面板的单张 AI 点评：只点评当前照片，缓存命中不重复计费。
+  // 进度展示：单张点评 total=1，用全局进度条表达不出来，所以这里用
+  // 「阶段文案 + 已耗时秒数」呈现，完成/失败后自动收起。
   const reviewOne = async (photoId: number) => {
     try {
       setBusy(true)
       await api.review({ photo_ids: [photoId], detail: 'low' })
-      notify('AI 点评已提交，完成后自动刷新')
+      setReviewing({ photoId, startedAt: Date.now() })
+      notify('AI 点评已提交，正在等待模型返回…')
       const poll = window.setInterval(async () => {
         try {
           const j = await api.getProgress()
+          setJob(j)   // 关键：同步全局进度，界面上的阶段指示器才会动
           if (!j.running) {
             window.clearInterval(poll)
+            setReviewing(null)
             reloadDetail()
             api.getStatus().then(setStatus).catch(() => {})
+            if (j.stage === 'error') {
+              notify(`AI 点评失败：${j.detail}`, 'error')
+            } else {
+              try {
+                const d = JSON.parse(j.detail || '{}')
+                notify(d.total
+                  ? `AI 点评完成（${d.ok}/${d.total} 成功）`
+                  : 'AI 点评完成')
+              } catch { notify('AI 点评完成') }
+            }
           }
         } catch { /* 轮询失败继续等 */ }
-      }, 900)
+      }, 700)
     } catch (e) {
+      setReviewing(null)
       notify(String(e), 'error')
     } finally {
       setBusy(false)
@@ -341,6 +371,8 @@ export default function App() {
         selected_ids: exportMode === 'selected' ? Array.from(selected) : undefined,
         // 按勾选导出时尊重用户逐张选择，不再做连拍组自动去重
         keep_only_best_in_group: exportMode === 'threshold',
+        // 导出范围跟随当前视图：历史/收藏视图导出的就是那一批
+        scope: view === 'source' ? 'source' : view,
       })
       setPlan(p)
       setShowExport(true)
@@ -359,6 +391,7 @@ export default function App() {
         min_score: exportMode === 'threshold' ? threshold : undefined,
         selected_ids: exportMode === 'selected' ? Array.from(selected) : undefined,
         keep_only_best_in_group: exportMode === 'threshold',
+        scope: view === 'source' ? 'source' : view,
       })
       notify(`导出完成：${r.copied + r.moved} 张${r.failed ? `，${r.failed} 失败` : ''}`)
       setShowExport(false)
@@ -444,8 +477,8 @@ export default function App() {
               <span className="sec-note">默认输出到源目录下的 like/</span>
             </div>
             <p className="hint">
-              选择待筛选的照片目录与输出位置。<strong>移动</strong>模式会把原图移入系统回收站（可还原），
-              默认为<strong>复制</strong>，原图保持不动。
+              选择待筛选的照片目录与输出位置。默认输出到源目录下的 <code>like/</code>；
+              复制/移动方式在第 04 步「筛选导出」中设置。
             </p>
             <div className="setup-grid">
               <div>
@@ -479,19 +512,6 @@ export default function App() {
                 </div>
               </div>
               <div>
-                <span className="field-label">输出方式</span>
-                <div className="segment">
-                  <button
-                    aria-pressed={cfg?.copy_mode === 'copy'}
-                    onClick={() => setCfg((c) => c ? { ...c, copy_mode: 'copy' } : c)}
-                  >复制</button>
-                  <button
-                    aria-pressed={cfg?.copy_mode === 'move'}
-                    onClick={() => setCfg((c) => c ? { ...c, copy_mode: 'move' } : c)}
-                  >移动</button>
-                </div>
-              </div>
-              <div>
                 <span className="field-label">大模型</span>
                 <label className="switch-wrap">
                   <span className="switch">
@@ -506,14 +526,6 @@ export default function App() {
                 </label>
               </div>
             </div>
-
-            {cfg?.copy_mode === 'move' && (
-              <div className="warn-strip">
-                <span>⚠</span>
-                <div><b>移动模式不可逆。</b>原图在复制校验通过后被移入 Windows 回收站，
-                可从回收站还原，但清空回收站后无法恢复。建议先用复制模式筛选。</div>
-              </div>
-            )}
 
             <div className="control-row" style={{ marginTop: 24 }}>
               <button className="btn btn-primary" onClick={startScan} disabled={busy || !cfg?.source_dir}>
@@ -603,10 +615,27 @@ export default function App() {
               {minScore > 0 && (
                 <button className="btn btn-sm btn-quiet" onClick={() => setMinScore(0)}>清除</button>
               )}
-              <button
-                className="btn btn-sm btn-quiet" style={{ marginLeft: 'auto' }}
-                disabled={selected.size === 0} onClick={clearSelection}
-              >取消全选{selected.size > 0 ? ` (${selected.size})` : ''}</button>
+              <div className="sort-bar" style={{ marginLeft: 'auto' }}>
+                <label className="field-label" style={{ margin: 0 }}>排序</label>
+                <select
+                  className="select" value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
+                >
+                  <option value="total">按分数</option>
+                  <option value="name">按名称</option>
+                  <option value="size">按大小</option>
+                  <option value="taken">按拍摄时间</option>
+                </select>
+                <button
+                  className="btn btn-sm btn-quiet sort-dir"
+                  title={sortDir === 'desc' ? '当前：降序，点击切换为升序' : '当前：升序，点击切换为降序'}
+                  onClick={() => setSortDir(sortDir === 'desc' ? 'asc' : 'desc')}
+                >{sortDir === 'desc' ? '↓ 降序' : '↑ 升序'}</button>
+                <button
+                  className="btn btn-sm btn-quiet"
+                  disabled={selected.size === 0} onClick={clearSelection}
+                >取消全选{selected.size > 0 ? ` (${selected.size})` : ''}</button>
+              </div>
             </div>
 
             {photos.length === 0 ? (
@@ -682,38 +711,105 @@ export default function App() {
               <h2 className="sec-title">筛选导出</h2>
               <span className="sec-note">先 dry-run 预览，再执行</span>
             </div>
-            <div className="control-row">
-              <div className="export-mode">
-                <button
-                  className="chip" aria-pressed={exportMode === 'threshold'}
-                  onClick={() => setExportMode('threshold')}
-                >按分数阈值</button>
-                <button
-                  className="chip" aria-pressed={exportMode === 'selected'}
-                  disabled={selected.size === 0}
-                  onClick={() => setExportMode('selected')}
-                >按勾选照片 ({selected.size})</button>
+
+            {/* 导出卡片：输出方式 + 选取范围 + 目标目录 + 预览 */}
+            <div className="export-card">
+              <div className="export-card-row">
+                <div className="export-field">
+                  <span className="field-label">输出方式</span>
+                  <div className="segment">
+                    <button
+                      aria-pressed={cfg?.copy_mode === 'copy'}
+                      onClick={() => setCfg((c) => c ? { ...c, copy_mode: 'copy' } : c)}
+                    >复制</button>
+                    <button
+                      aria-pressed={cfg?.copy_mode === 'move'}
+                      onClick={() => setCfg((c) => c ? { ...c, copy_mode: 'move' } : c)}
+                    >移动</button>
+                  </div>
+                </div>
+                <div className="export-field">
+                  <span className="field-label">选取范围</span>
+                  <div className="export-mode">
+                    <button
+                      className="chip" aria-pressed={exportMode === 'threshold'}
+                      onClick={() => setExportMode('threshold')}
+                    >按分数阈值</button>
+                    <button
+                      className="chip" aria-pressed={exportMode === 'selected'}
+                      disabled={selected.size === 0}
+                      onClick={() => setExportMode('selected')}
+                    >按勾选照片 ({selected.size})</button>
+                  </div>
+                </div>
               </div>
-              <button className="btn btn-primary" onClick={openExport} style={{ marginLeft: 'auto' }}>
-                预览导出清单
-              </button>
+
+              {exportMode === 'threshold' ? (
+                <div className="export-card-row">
+                  <div className="export-field">
+                    <span className="field-label">入选阈值</span>
+                    <div className="threshold-row">
+                      <input
+                        type="range" min={0} max={100} value={threshold}
+                        onChange={(e) => setThreshold(Number(e.target.value))}
+                        style={{ width: 200 }}
+                      />
+                      <span className="progress-txt">{threshold} 分</span>
+                    </div>
+                  </div>
+                  <div className="export-field">
+                    <span className="field-label">目标目录</span>
+                    <div className="target-row">
+                      <input
+                        id="dst-export" className="path-input" value={effectiveTarget}
+                        onChange={(e) => setCfg((c) => c ? { ...c, target_dir: e.target.value } : c)}
+                      />
+                      <button className="btn btn-sm" onClick={async () => {
+                        const p = await pickFolder()
+                        if (p) setCfg((c) => c ? { ...c, target_dir: p } : c)
+                        else notify('未能打开目录选择窗口', 'error')
+                      }}>浏览</button>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="export-card-row">
+                  <div className="export-field">
+                    <span className="field-label">目标目录</span>
+                    <div className="target-row">
+                      <input
+                        id="dst-export" className="path-input" value={effectiveTarget}
+                        onChange={(e) => setCfg((c) => c ? { ...c, target_dir: e.target.value } : c)}
+                      />
+                      <button className="btn btn-sm" onClick={async () => {
+                        const p = await pickFolder()
+                        if (p) setCfg((c) => c ? { ...c, target_dir: p } : c)
+                        else notify('未能打开目录选择窗口', 'error')
+                      }}>浏览</button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {cfg?.copy_mode === 'move' && (
+                <div className="warn-strip" style={{ margin: '0 0 14px' }}>
+                  <span>⚠</span>
+                  <div><b>移动模式不可逆。</b>原图在复制校验通过后被移入 Windows 回收站，
+                  可从回收站还原，但清空回收站后无法恢复。建议先用复制模式筛选。</div>
+                </div>
+              )}
+
+              <div className="export-card-foot">
+                <p className="hint" style={{ margin: 0, flex: 1 }}>
+                  {exportMode === 'threshold'
+                    ? `导出${scopeLabel}中达到 ${threshold} 分的照片；连拍组默认只导出组内最优的一张。`
+                    : `只导出已勾选的 ${selected.size} 张（不受分数阈值和连拍组去重限制，人工排除的除外）。`}
+                </p>
+                <button className="btn btn-primary" onClick={openExport}>
+                  预览导出清单
+                </button>
+              </div>
             </div>
-            {exportMode === 'threshold' ? (
-              <div className="control-row" style={{ marginTop: 12 }}>
-                <label className="field-label" style={{ margin: 0 }}>入选阈值</label>
-                <input
-                  type="range" min={0} max={100} value={threshold}
-                  onChange={(e) => setThreshold(Number(e.target.value))}
-                  style={{ width: 180 }}
-                />
-                <span className="progress-txt">{threshold} 分</span>
-              </div>
-            ) : null}
-            <p className="hint" style={{ marginTop: 12 }}>
-              {exportMode === 'threshold'
-                ? '导出全部达到阈值的照片；连拍组默认只导出组内最优的一张。'
-                : `只导出已勾选的 ${selected.size} 张（不受分数阈值和连拍组去重限制，人工排除的除外）。`}
-            </p>
           </section>
         </main>
 
@@ -740,14 +836,34 @@ export default function App() {
                   <button className="btn btn-sm" onClick={() => { setLightboxId(detail.id); resetView() }}>全屏预览</button>
                   <button
                     className="btn btn-sm btn-primary"
-                    disabled={busy}
+                    disabled={busy || reviewing?.photoId === detail.id}
                     onClick={() => cfg?.llm_has_key ? reviewOne(detail.id) : setShowLlm(true)}
                     title={cfg?.llm_has_key ? '用大模型点评当前这张照片' : '未配置 Key，点击前往设置'}
                   >
-                    {detail.llm_review ? '重新 AI 点评' : 'AI 点评'}
+                    {reviewing?.photoId === detail.id
+                      ? '点评中…'
+                      : detail.llm_review ? '重新 AI 点评' : 'AI 点评'}
                   </button>
                 </div>
               </div>
+
+              {/* 单张点评进度：阶段文案 + 实时耗时（单张任务没有可用的百分比） */}
+              {reviewing?.photoId === detail.id && (
+                <div className="review-progress">
+                  <div className="review-bar"><i /></div>
+                  <div className="review-txt">
+                    <span className="review-stage">
+                      {job.stage === 'llm'
+                        ? (elapsed < 3 ? '正在上传图片…' : '模型正在分析这张照片…')
+                        : '准备中…'}
+                    </span>
+                    <span className="review-elapsed">已等待 {elapsed}s</span>
+                  </div>
+                  <div className="review-note">
+                    大模型单张通常需要 10~50 秒，期间可继续浏览其它照片。
+                  </div>
+                </div>
+              )}
 
               <div className="insp-section">
                 <div className="insp-label">总分</div>

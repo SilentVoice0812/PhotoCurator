@@ -410,6 +410,58 @@ button { cursor: pointer; }
 .lightbox-nav:disabled { opacity: .25; cursor: not-allowed; }
 .lightbox-hint { text-align: center; padding: var(--s3); font-size: 11px; color: var(--ink-300); }
 
+/* ---- 导出卡片（第 04 步）：输出方式 + 范围 + 目标目录 收拢在一张卡里 ---- */
+.export-card {
+  border: 1px solid var(--line); border-radius: var(--r-lg, 12px);
+  background: var(--surface, var(--paper)); padding: 18px 20px 16px;
+  display: flex; flex-direction: column; gap: 16px;
+}
+.export-card-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+  gap: 18px 24px; align-items: start;
+}
+.export-field { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.export-field .field-label { margin: 0; }
+.threshold-row { display: flex; align-items: center; gap: 12px; }
+.target-row { display: flex; align-items: center; gap: 8px; }
+.target-row .path-input { flex: 1; min-width: 0; }
+.export-card-foot {
+  display: flex; align-items: center; gap: 16px;
+  padding-top: 14px; border-top: 1px solid var(--line);
+}
+
+/* ---- 排序栏 ---- */
+.sort-bar { display: flex; align-items: center; gap: 8px; }
+.sort-bar .select { flex: 0 0 auto; height: 30px; padding: 0 26px 0 10px; font-size: 12px; }
+.sort-dir { min-width: 74px; }
+
+/* ---- 单张 AI 点评进度 ---- */
+.review-progress {
+  margin: var(--s4) var(--s4) 0;
+  padding: 12px 14px; border-radius: var(--r);
+  border: 1px solid var(--line); background: var(--paper);
+}
+.review-bar {
+  height: 3px; border-radius: 2px; overflow: hidden;
+  background: var(--line); margin-bottom: 10px;
+}
+.review-bar i {
+  display: block; height: 100%; width: 36%; border-radius: 2px;
+  background: var(--accent);
+  animation: review-slide 1.15s var(--ease) infinite;
+}
+@keyframes review-slide {
+  0%   { transform: translateX(-100%); }
+  100% { transform: translateX(280%); }
+}
+.review-txt { display: flex; align-items: baseline; gap: 10px; }
+.review-stage { font-size: 12px; font-weight: 500; color: var(--text-1); }
+.review-elapsed {
+  margin-left: auto; font-family: var(--font-data); font-size: 11px;
+  color: var(--text-3); font-variant-numeric: tabular-nums;
+}
+.review-note { margin-top: 6px; font-size: 11px; color: var(--text-3); line-height: 1.6; }
+
 /* ---- 视图切换 / 收藏 / 分页（历史评分）---- */
 .view-switch { gap: 8px; align-items: center; }
 .view-switch .chip[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }

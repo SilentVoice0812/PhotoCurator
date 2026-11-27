@@ -109,14 +109,28 @@ def build_plan(
     mode: str = "copy",
     min_score: float | None = None,
     keep_only_best_in_group: bool = True,
+    scope: str = "source",
 ) -> ExportPlan:
-    """构建导出计划（不改动任何文件）。"""
-    source = Path(source).resolve()
+    """构建导出计划（不改动任何文件）。
+
+    ``scope``：
+    - ``source``  ：仅当前源目录（默认，导出的就是刚扫描的那批）；
+    - ``history`` ：全库已评分照片（跨目录，与「历史评分」视图一致）；
+    - ``favorite``：全库收藏照片。
+
+    跨目录时文件名可能重复，因此目标路径加上「上级目录名」前缀避免互相覆盖。
+    """
+    source = Path(source).resolve() if source is not None else None
     target_dir = Path(target_dir).resolve()
     plan = ExportPlan(target_dir=target_dir, mode=mode)
 
-    where = ["p.source_root = ?"]
-    params: list[Any] = [str(source)]
+    if scope == "history":
+        where = ["a.total IS NOT NULL"]
+    elif scope == "favorite":
+        where = ["p.favorite = 1"]
+    else:
+        where = ["p.source_root = ?"]
+    params: list[Any] = [] if scope in ("history", "favorite") else [str(source)]
     if selected_ids is not None:
         if not selected_ids:
             return plan
@@ -125,7 +139,7 @@ def build_plan(
 
     rows = db.query(
         f"""
-        SELECT p.id, p.path, p.rel_path, p.size_bytes,
+        SELECT p.id, p.path, p.rel_path, p.size_bytes, p.source_root,
                a.total, a.dims, a.category, a.reasons, a.is_group_best,
                o.decision
         FROM photos p
@@ -153,10 +167,16 @@ def build_plan(
         src = Path(r["path"])
         if not src.exists():
             continue
-        dst = target_dir / r["rel_path"]
+        rel = str(r["rel_path"])
+        # 跨目录导出时同名文件会互相覆盖：用「上级目录名/文件名」区分。
+        if scope in ("history", "favorite"):
+            root = str(r["source_root"] or "")
+            parent = Path(root).name or "unknown"
+            rel = f"{parent}/{rel}"
+        dst = target_dir / rel
         if dst.exists():
             dst = unique_dst(dst)
-            plan.conflicts.append(f"{r['rel_path']} 已存在，将重命名为 {dst.name}")
+            plan.conflicts.append(f"{rel} 已存在，将重命名为 {dst.name}")
 
         review = None
         llm_row = db.query_one(
@@ -173,7 +193,7 @@ def build_plan(
             photo_id=int(r["id"]),
             src=src,
             dst=dst,
-            rel_path=str(r["rel_path"]),
+            rel_path=rel,
             total=float(r["total"] or 0.0),
             category=r["category"],
             dims=_loads_dict(r["dims"]),

@@ -106,6 +106,8 @@ class ExportPlanIn(BaseModel):
     selected_ids: list[int] | None = None
     #: 连拍组是否只导出组内最优（plan 与 run 必须用同一值，否则数量对不上）
     keep_only_best_in_group: bool = True
+    #: 导出范围：source（当前源目录）/ history（全库已评分）/ favorite（收藏）
+    scope: str = "source"
 
 
 class ExportRunIn(BaseModel):
@@ -116,6 +118,7 @@ class ExportRunIn(BaseModel):
     write_sidecar: bool = True
     write_reports: bool = True
     keep_only_best_in_group: bool = True
+    scope: str = "source"
 
 
 # ---------------------------------------------------------------------------
@@ -328,6 +331,7 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         decision: str | None = None,
         group_best_only: bool = False,
         sort: str = "total",
+        order: str = "desc",
         scope: str = "source",
     ) -> dict[str, Any]:
         """照片列表。
@@ -365,14 +369,24 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         if group_best_only:
             where.append("COALESCE(a.is_group_best, 1) = 1")
         if sort == "total":
-            order = "a.total DESC"
+            sort_expr = "a.total"
         elif sort == "name":
-            order = "p.rel_path ASC"
+            sort_expr = "p.rel_path"
+        elif sort == "size":
+            sort_expr = "p.size_bytes"
+        elif sort == "taken":
+            # 拍摄时间：EXIF 缺失的排在最后（空串比任何日期都小，升序时自然靠前，
+            # 所以这里用 NULLS LAST 语义的反向写法：升序时空值排末尾）
+            sort_expr = "CASE WHEN p.taken_at IS NULL OR p.taken_at='' THEN 1 ELSE 0 END"
+            sort_expr += ", p.taken_at"
+        elif sort == "scanned":
+            sort_expr = "p.mtime"
         elif sort == "recent":
-            # 历史/收藏默认「最近评分优先」，用 assessments 更新时间倒序
-            order = "a.updated_at DESC, p.id DESC"
+            sort_expr = "a.updated_at"
         else:
-            order = "p.id ASC"
+            sort_expr = "p.id"
+        direction = "DESC" if order == "desc" else "ASC"
+        order_by = f"{sort_expr} {direction}, p.id DESC"
 
         clause = (" WHERE " + " AND ".join(where)) if where else ""
         total = int(state.db.scalar(
@@ -401,7 +415,7 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
                 ) g ON g.group_id = m.group_id
             ) gm ON gm.photo_id=p.id
             {clause}
-            ORDER BY {order}
+            ORDER BY {order_by}
             LIMIT ? OFFSET ?
             """,
             [*params, max(1, limit), max(0, offset)],
@@ -646,7 +660,8 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             raise HTTPException(400, "未配置 API Key")
 
         source = state.cfg.source_dir
-        if source is None:
+        # 指定单张点评时不需要源目录（照片可能来自历史视图里的其它目录）
+        if source is None and not payload.photo_ids:
             raise HTTPException(400, "未设置源目录")
 
         def _progress(stage: str, done: int, total: int, detail: str) -> None:
@@ -680,7 +695,7 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
     @app.post("/api/export/plan")
     def export_plan(payload: ExportPlanIn) -> dict[str, Any]:
         source = state.cfg.source_dir
-        if source is None:
+        if source is None and payload.scope == "source":
             raise HTTPException(400, "未设置源目录")
         target = Path(payload.target_dir).expanduser() if payload.target_dir else state.cfg.default_target_dir
         mode = payload.mode or state.cfg.copy_mode
@@ -690,13 +705,14 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             mode=mode,
             min_score=payload.min_score,
             keep_only_best_in_group=payload.keep_only_best_in_group,
+            scope=payload.scope,
         )
         return plan.as_dict()
 
     @app.post("/api/export/run")
     def export_run(payload: ExportRunIn) -> dict[str, Any]:
         source = state.cfg.source_dir
-        if source is None:
+        if source is None and payload.scope == "source":
             raise HTTPException(400, "未设置源目录")
         target = Path(payload.target_dir).expanduser().resolve()
         plan = build_plan(
@@ -705,6 +721,7 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             mode=payload.mode,
             min_score=payload.min_score,
             keep_only_best_in_group=payload.keep_only_best_in_group,
+            scope=payload.scope,
         )
         if not plan.items:
             raise HTTPException(400, "没有符合条件的照片")

@@ -433,23 +433,38 @@ class Pipeline:
 
         详情页的「AI 点评」按钮传单张 id；批量入口仍用 Top-N + 阈值边界。
         """
-        source = Path(source).resolve()
-        rows = self.db.query(
-            """
-            SELECT p.id, p.path, p.sha256, a.total
-            FROM photos p JOIN assessments a ON a.photo_id = p.id
-            WHERE p.source_root=? AND p.decode_error IS NULL
-            ORDER BY a.total DESC
-            """,
-            (str(source),),
-        )
-        if not rows:
+        source = Path(source).resolve() if source is not None else None
+        if photo_ids:
+            # 指定照片时**跨目录**查找：历史/收藏视图里可能点评的是其它源目录
+            # 的照片，若按 source_root 过滤会静默返回空（点了没反应）。
+            wanted = {int(i) for i in photo_ids}
+            placeholders = ",".join("?" for _ in wanted)
+            rows = self.db.query(
+                f"""
+                SELECT p.id, p.path, p.sha256, a.total
+                FROM photos p JOIN assessments a ON a.photo_id = p.id
+                WHERE p.id IN ({placeholders}) AND p.decode_error IS NULL
+                ORDER BY a.total DESC
+                """,
+                tuple(wanted),
+            )
+            candidates = list(rows)
+        else:
+            rows = self.db.query(
+                """
+                SELECT p.id, p.path, p.sha256, a.total
+                FROM photos p JOIN assessments a ON a.photo_id = p.id
+                WHERE p.source_root=? AND p.decode_error IS NULL
+                ORDER BY a.total DESC
+                """,
+                (str(source),),
+            )
+            candidates = list(rows)
+
+        if not candidates:
             return []
 
-        if photo_ids:
-            wanted = {int(i) for i in photo_ids}
-            candidates = [r for r in rows if int(r["id"]) in wanted]
-        else:
+        if not photo_ids:
             totals = [float(r["total"]) for r in rows]
             if not totals:
                 return []
