@@ -47,6 +47,10 @@ export default function App() {
   const [showExport, setShowExport] = useState(false)
   const [showLlm, setShowLlm] = useState(false)
   const [showSpec, setShowSpec] = useState(false)
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; photo: PhotoBrief } | null>(null)
+  const [showInfo, setShowInfo] = useState(false)
+  const [lightboxId, setLightboxId] = useState<number | null>(null)
+  const [lightboxZoom, setLightboxZoom] = useState(1)
   const [plan, setPlan] = useState<ExportPlanResponse | null>(null)
   const [busy, setBusy] = useState(false)
   const toastTimer = useRef<number | null>(null)
@@ -149,6 +153,39 @@ export default function App() {
       notify(String(e), 'error')
     }
   }
+
+  // 右键菜单：查看详细信息（用已有 activeId 详情数据，未选中时先选中）
+  const openInfo = (photo: PhotoBrief) => {
+    setCtxMenu(null)
+    setActiveId(photo.id)
+    api.getPhoto(photo.id).then(setDetail).catch((e) => notify(String(e), 'error'))
+    setShowInfo(true)
+  }
+
+  // 全屏预览：按当前可见列表顺序左右切换
+  const lightboxIndex = lightboxId == null ? -1 : photos.findIndex((p) => p.id === lightboxId)
+  const stepLightbox = (delta: number) => {
+    if (lightboxIndex < 0 || photos.length === 0) return
+    const next = (lightboxIndex + delta + photos.length) % photos.length
+    setLightboxId(photos[next].id)
+    setLightboxZoom(1)
+  }
+
+  useEffect(() => {
+    if (lightboxId == null && !showInfo && !ctxMenu) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setLightboxId(null); setShowInfo(false); setCtxMenu(null)
+      } else if (lightboxId != null) {
+        if (e.key === 'ArrowRight') stepLightbox(1)
+        if (e.key === 'ArrowLeft') stepLightbox(-1)
+        if (e.key === '+' || e.key === '=') setLightboxZoom((z) => Math.min(4, z + 0.25))
+        if (e.key === '-') setLightboxZoom((z) => Math.max(0.5, z - 0.25))
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [lightboxId, showInfo, ctxMenu, photos])
 
   const startScan = async () => {
     try {
@@ -465,7 +502,10 @@ export default function App() {
                     data-selected={selected.has(p.id)}
                     data-excluded={excluded.has(p.id)}
                     onClick={() => toggleSelect(p.id)}
-                    onContextMenu={(e) => { e.preventDefault(); toggleExclude(p.id) }}
+                    onContextMenu={(e) => {
+                      e.preventDefault()
+                      setCtxMenu({ x: e.clientX, y: e.clientY, photo: p })
+                    }}
                   >
                     <div className="photo-frame">
                       <img src={p.thumb_url} alt={p.name} loading="lazy" />
@@ -584,6 +624,10 @@ export default function App() {
                   {detail.width}×{detail.height} · {detail.format?.toUpperCase()}
                   {detail.exif.camera ? ` · ${detail.exif.camera}` : ''}
                   {detail.exif.focal_length ? ` · ${detail.exif.focal_length}mm` : ''}
+                </div>
+                <div className="insp-actions">
+                  <button className="btn btn-sm" onClick={() => setShowInfo(true)}>详细信息</button>
+                  <button className="btn btn-sm btn-primary" onClick={() => { setLightboxId(detail.id); setLightboxZoom(1) }}>全屏预览</button>
                 </div>
               </div>
 
@@ -891,9 +935,131 @@ export default function App() {
         </div>
       )}
 
+      {/* ============ 右键菜单 ============ */}
+      {ctxMenu && (
+        <>
+          <div className="ctx-backdrop" onClick={() => setCtxMenu(null)} onContextMenu={(e) => { e.preventDefault(); setCtxMenu(null) }} />
+          <div className="ctx-menu" style={{ left: ctxMenu.x, top: ctxMenu.y }}>
+            <div className="ctx-title">{ctxMenu.photo.name}</div>
+            <button onClick={() => { setActiveId(ctxMenu.photo.id); setCtxMenu(null) }}>
+              查看详情 <span>评分 · 四维 · 建议</span>
+            </button>
+            <button onClick={() => openInfo(ctxMenu.photo)}>
+              图片详细信息 <span>拍摄参数 · 文件大小</span>
+            </button>
+            <button onClick={() => { setLightboxId(ctxMenu.photo.id); setLightboxZoom(1); setCtxMenu(null) }}>
+              全屏预览原图 <span>ESC 退出 · ←→ 切换</span>
+            </button>
+            <div className="ctx-sep" />
+            <button onClick={() => { toggleSelect(ctxMenu.photo.id); setCtxMenu(null) }}>
+              {selected.has(ctxMenu.photo.id) ? '取消勾选' : '加入勾选'}
+            </button>
+            <button onClick={() => { toggleExclude(ctxMenu.photo.id); setCtxMenu(null) }}>
+              {excluded.has(ctxMenu.photo.id) ? '恢复图片' : '排除图片'}
+            </button>
+          </div>
+        </>
+      )}
+
+      {/* ============ 图片详细信息 ============ */}
+      {showInfo && detail && (
+        <div className="modal-backdrop" onClick={() => setShowInfo(false)}>
+          <div className="modal info-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <h3 className="modal-title">图片详细信息</h3>
+              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowInfo(false)}>✕</button>
+            </div>
+            <div className="info-body">
+              <div className="info-preview">
+                <img src={`/api/preview/${detail.id}`} alt={detail.rel_path} />
+              </div>
+              <div className="info-fields">
+                <div className="info-group-title">文件</div>
+                <div className="info-grid">
+                  <div className="info-k">文件名</div><div className="info-v">{detail.rel_path.split(/[\\/]/).pop()}</div>
+                  <div className="info-k">完整路径</div><div className="info-v info-path" title={detail.path}>{detail.path}</div>
+                  <div className="info-k">文件大小</div><div className="info-v">{formatSize(detail.exif.file_size)}</div>
+                  <div className="info-k">像素尺寸</div><div className="info-v">{detail.width} × {detail.height}</div>
+                  <div className="info-k">格式</div><div className="info-v">{detail.format?.toUpperCase() || '—'}</div>
+                </div>
+                <div className="info-group-title">拍摄参数</div>
+                <div className="info-grid">
+                  {([
+                    ['拍摄时间', detail.exif.taken_at],
+                    ['相机', detail.exif.camera],
+                    ['镜头', detail.exif.lens],
+                    ['焦距', detail.exif.focal_length != null ? `${detail.exif.focal_length} mm` : null],
+                    ['等效焦距', detail.exif.focal_length_35mm != null ? `${detail.exif.focal_length_35mm} mm` : null],
+                    ['光圈', detail.exif.aperture != null ? `f/${detail.exif.aperture}` : null],
+                    ['快门', detail.exif.shutter],
+                    ['ISO', detail.exif.iso],
+                    ['曝光补偿', detail.exif.exposure_bias != null ? `${detail.exif.exposure_bias > 0 ? '+' : ''}${detail.exif.exposure_bias} EV` : null],
+                    ['曝光模式', detail.exif.exposure_program],
+                    ['测光模式', detail.exif.metering_mode],
+                    ['白平衡', detail.exif.white_balance],
+                    ['闪光灯', detail.exif.flash],
+                    ['色彩空间', detail.exif.color_space],
+                    ['机身序列号', detail.exif.body_serial],
+                    ['快门次数', detail.exif.shutter_count != null ? `${detail.exif.shutter_count} 次` : '未记录（相机未写入）'],
+                  ] as [string, string | number | null | undefined][]).map(([k, v]) => (
+                    <div key={k} className="info-pair">
+                      <div className="info-k">{k}</div>
+                      <div className="info-v">{v == null || v === '' ? '—' : String(v)}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+            <div className="modal-foot">
+              <button onClick={() => { setShowInfo(false); setLightboxId(detail.id); setLightboxZoom(1) }}>全屏预览</button>
+              <button className="btn btn-primary" onClick={() => setShowInfo(false)}>关闭</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ============ 全屏原图预览 ============ */}
+      {lightboxId != null && (
+        <div className="lightbox" onClick={() => setLightboxId(null)}>
+          <div className="lightbox-bar" onClick={(e) => e.stopPropagation()}>
+            <span className="lightbox-title">
+              {photos[lightboxIndex]?.name || `#${lightboxId}`}
+              <span className="lightbox-count">{lightboxIndex + 1} / {photos.length}</span>
+            </span>
+            <div className="lightbox-actions">
+              <button onClick={() => setLightboxZoom((z) => Math.max(0.5, z - 0.25))} title="缩小">−</button>
+              <span className="lightbox-zoom">{Math.round(lightboxZoom * 100)}%</span>
+              <button onClick={() => setLightboxZoom((z) => Math.min(4, z + 0.25))} title="放大">+</button>
+              <button onClick={() => setLightboxId(null)} title="关闭 ESC">✕</button>
+            </div>
+          </div>
+          <div className="lightbox-stage" onClick={(e) => e.stopPropagation()}>
+            <button className="lightbox-nav prev" onClick={() => stepLightbox(-1)} disabled={photos.length < 2} title="上一张 ←">‹</button>
+            <img
+              src={`/api/preview/${lightboxId}`}
+              alt="原图预览"
+              style={{ transform: `scale(${lightboxZoom})` }}
+              onClick={(e) => { e.stopPropagation(); setLightboxZoom((z) => z >= 4 ? 1 : Math.min(4, z + 0.25)) }}
+            />
+            <button className="lightbox-nav next" onClick={() => stepLightbox(1)} disabled={photos.length < 2} title="下一张 →">›</button>
+          </div>
+          <div className="lightbox-hint" onClick={(e) => e.stopPropagation()}>
+            ESC 关闭 · ← → 切换 · +/- 缩放 · 点击图片放大
+          </div>
+        </div>
+      )}
+
       {toast && <div className="toast" data-kind={toast.kind}>{toast.text}</div>}
     </div>
   )
+}
+
+/** 字节数格式化。 */
+function formatSize(n: number | null | undefined): string {
+  if (n == null) return '—'
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / 1024 / 1024).toFixed(2)} MB`
 }
 
 /** 触发系统文件夹选择对话框（桌面端走 pywebview 桥，浏览器模式走后端接口）。 */

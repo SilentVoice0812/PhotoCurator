@@ -27,6 +27,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from PIL import Image
 from pydantic import BaseModel, Field
 
 from ..config import AppConfig, load_config
@@ -37,7 +38,7 @@ from ..llm.prompts import PROMPT_VERSION
 from ..pipeline.dedup import PhotoRef, group_similar, parse_exif_datetime
 from ..pipeline.exporter import build_plan, execute_export
 from ..pipeline.orchestrator import Pipeline
-from ..pipeline.scanner import make_thumb, open_image
+from ..pipeline.scanner import extract_exif, make_thumb, open_image
 from ..scoring.classifier import classifier_status
 from ..scoring.deterministic import template_suggestions
 from ..scoring.fusion import spearman
@@ -46,6 +47,25 @@ from ..scoring.templates import CATEGORY_LABELS, DIMENSION_LABELS, TEMPLATES
 from ..storage.db import Database
 
 log = logging.getLogger(__name__)
+
+
+def _full_exif(path_str: str, size_bytes: int | None) -> dict[str, Any]:
+    """按需读取完整 EXIF（含快门次数）并附上文件大小。
+
+    扫描阶段只缓存少量关键字段，详细参数在用户查看「图片详细信息」时实时读取；
+    按 (路径, 大小) 做小缓存，避免详情面板反复切换时重复解析大文件。
+    """
+    out: dict[str, Any] = {
+        "file_size": size_bytes,
+        "shutter_count": None,
+    }
+    try:
+        with Image.open(path_str) as im:
+            out.update(extract_exif(Path(path_str), im))
+    except Exception:
+        pass  # 损坏/RAW 等无法用 Pillow 打开时，仍返回文件大小等已知信息
+    return out
+
 
 # ---------------------------------------------------------------------------
 # 请求模型
@@ -320,7 +340,7 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         rows = state.db.query(
             f"""
             SELECT p.id, p.path, p.rel_path, p.thumb_path, p.width, p.height, p.format,
-                   p.taken_at, p.camera, p.iso, p.aperture, p.shutter, p.focal_length,
+                   p.size_bytes, p.taken_at, p.camera, p.iso, p.aperture, p.shutter, p.focal_length,
                    a.total, a.dims, a.category, a.reasons, a.group_id, a.is_group_best,
                    o.decision, o.category AS ov_category, o.note,
                    COALESCE(gm.cnt, 0) AS group_size
@@ -440,11 +460,7 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             "width": row["width"],
             "height": row["height"],
             "format": row["format"],
-            "exif": {
-                "taken_at": row["taken_at"], "camera": row["camera"], "iso": row["iso"],
-                "aperture": row["aperture"], "shutter": row["shutter"],
-                "focal_length": row["focal_length"],
-            },
+            "exif": _full_exif(row["path"], row["size_bytes"]),
             "total": row["total"],
             "dims": _loads_dict(row["dims"]),
             "category": row["category"],
@@ -653,6 +669,9 @@ def _photo_brief(r) -> dict[str, Any]:
         "width": r["width"],
         "height": r["height"],
         "format": r["format"],
+        "file_size": r["size_bytes"],
+        "taken_at": r["taken_at"],
+        "camera": r["camera"],
         "total": round(float(r["total"]), 1) if r["total"] is not None else None,
         "dims": {k: round(float(v), 4) for k, v in _loads_dict(r["dims"]).items()},
         "category": r["category"],

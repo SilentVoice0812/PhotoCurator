@@ -10,6 +10,9 @@ export interface PhotoBrief {
   width: number | null
   height: number | null
   format: string | null
+  file_size: number | null
+  taken_at: string | null
+  camera: string | null
   total: number | null
   dims: Partial<Dims>
   category: string | null

@@ -189,8 +189,61 @@ def open_image(path: Path) -> Image.Image:
     return img
 
 
+def _decode_shutter_count(makernote: object) -> int | None:
+    """从 Nikon MakerNote 中解析机身快门次数。
+
+    Nikon Z 系列等机型把快门计数写在 MakerNote IFD0 的 tag ``0x0084``，
+    类型是 SHORT/LONG 单值；另一些机型（如本项目的 Z50_2）该 tag 是镜头规格，
+    此时返回 ``None``，界面显示「未记录」，绝不把镜头数据当成快门次数。
+    同时兼容部分机型在 MakerNote 尾部写入明文 ``ShutterCount`` 的情况。
+    """
+    if not isinstance(makernote, (bytes, bytearray)):
+        return None
+    raw = bytes(makernote)
+    # 明文标记：ShutterCount=12345 或 "ShutterCount" 后跟数字
+    import re
+    m = re.search(rb"ShutterCount\D{0,8}(\d{2,9})", raw)
+    if m:
+        try:
+            return int(m.group(1))
+        except ValueError:
+            pass
+    # Nikon Type 2/3：'Nikon\0' + version(4) + TIFF header
+    if not raw.startswith(b"Nikon\x00") or len(raw) < 18:
+        return None
+    try:
+        import struct
+
+        endian = "<" if raw[10:14] == b"II*\x00" else ">"
+        ifd_off = struct.unpack(endian + "I", raw[14:18])[0]
+        base = 10
+        pos = base + ifd_off
+        if pos + 2 > len(raw):
+            return None
+        count = struct.unpack(endian + "H", raw[pos:pos + 2])[0]
+        type_size = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8}
+        for i in range(min(count, 500)):
+            e = pos + 2 + i * 12
+            if e + 12 > len(raw):
+                break
+            tag, typ, n = struct.unpack(endian + "HHI", raw[e:e + 8])
+            if tag != 0x0084 or n != 1 or typ not in (3, 4):
+                continue  # 只认单值 SHORT/LONG；RATIONAL 多值是镜头规格
+            vo = e + 8
+            size = type_size.get(typ, 4) * n
+            vraw = raw[vo:vo + size] if size <= 4 else raw[
+                base + struct.unpack(endian + "I", raw[vo:vo + 4])[0]:
+            ][:size]
+            if typ == 3:
+                return int(struct.unpack(endian + "H", vraw[:2])[0])
+            return int(struct.unpack(endian + "I", vraw[:4])[0])
+    except Exception:
+        pass
+    return None
+
+
 def extract_exif(path: Path, img: Image.Image | None = None) -> dict[str, object]:
-    """提取 EXIF 关键字段（拍摄时间、相机、ISO、光圈、快门、焦距）。"""
+    """提取 EXIF 关键字段（拍摄时间、相机、ISO、光圈、快门、焦距及详细参数）。"""
     info: dict[str, object] = {}
     exif = None
     try:
@@ -277,6 +330,62 @@ def extract_exif(path: Path, img: Image.Image | None = None) -> dict[str, object
     focal = _num(ifd.get(0x920A) or _get(0x920A))
     if focal is not None:
         info["focal_length"] = focal
+
+    # ---- 详细拍摄参数（用于「图片详细信息」面板）----
+    # 同时兼容 Exif IFD（真实相机）与顶层写入（部分软件生成的合成图）。
+    def _detail(tag: int) -> object:
+        v = ifd.get(tag)
+        return v if v is not None else _get(tag)
+
+    focal35 = _num(_detail(0xA405))
+    if focal35 is not None:
+        info["focal_length_35mm"] = int(focal35)
+
+    lens = _detail(0xA434)
+    if isinstance(lens, bytes):
+        lens = lens.decode("ascii", errors="ignore").rstrip("\x00")
+    if isinstance(lens, str):
+        lens = lens.replace("\x00", "").strip()
+    if lens and isinstance(lens, str):
+        info["lens"] = lens
+
+    bias = _num(_detail(0x9204))
+    if bias is not None:
+        info["exposure_bias"] = round(bias, 2)
+
+    program = {0: "未定义", 1: "手动 M", 2: "光圈优先 A", 3: "快门优先 S",
+               4: "程序自动 P", 5: "创意", 6: "运动", 7: "人像", 8: "风景"}.get(
+                   int(_detail(0x8822) or 0))
+    if program:
+        info["exposure_program"] = program
+
+    metering = {0: "未知", 1: "平均测光", 2: "中央重点", 3: "点测光",
+                4: "多点测光", 5: "评价测光", 6: "局部测光"}.get(
+                    int(_detail(0x9207) or 0))
+    if metering:
+        info["metering_mode"] = metering
+
+    wb = {0: "自动", 1: "手动", 2: "白炽灯", 3: "荧光灯", 4: "闪光灯",
+          5: "阴天", 6: "阴影", 7: "日光", 9: "自动(白)"}.get(int(_detail(0xA403) or 0))
+    if wb:
+        info["white_balance"] = wb
+
+    flash = int(_detail(0x9209) or 0)
+    info["flash"] = "未闪光" if flash in (0, 16) or flash & 0x1 == 0 else "已闪光"
+
+    color_space = {1: "sRGB", 2: "Adobe RGB"}.get(int(_detail(0xA001) or 0))
+    if color_space:
+        info["color_space"] = color_space
+
+    serial = _detail(0xA431)
+    if isinstance(serial, bytes):
+        serial = serial.decode("ascii", errors="ignore").rstrip("\x00")
+    if isinstance(serial, str) and serial.strip():
+        info["body_serial"] = serial.strip()
+
+    shutter_count = _decode_shutter_count(_detail(0x927C))
+    if shutter_count is not None:
+        info["shutter_count"] = shutter_count
 
     return info
 
