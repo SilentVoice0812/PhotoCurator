@@ -96,6 +96,16 @@ export interface JobState {
 
 export interface PhotoListResponse { total: number; offset: number; limit: number; items: PhotoBrief[] }
 
+export interface ExportItemBrief {
+  photo_id: number
+  src: string
+  dst: string
+  rel_path: string
+  total: number
+  category: string | null
+  kind: 'photo' | 'raw'
+}
+
 export interface ExportPlanResponse {
   count: number
   target_dir: string | null
@@ -103,11 +113,14 @@ export interface ExportPlanResponse {
   conflicts: string[]
   total_size: number
   total_size_mb: number
-  items: { photo_id: number; src: string; dst: string; rel_path: string; total: number; category: string | null }[]
+  items: ExportItemBrief[]
+  raw_count: number
+  raw_missing: string[]
+  raw_items: ExportItemBrief[]
 }
 
 export interface ExportResult {
-  copied: number; moved: number; failed: number; sidecars: number
+  copied: number; moved: number; failed: number; sidecars: number; raw_copied: number
   errors: string[]; report_csv: string | null; report_json: string | null
 }
 
@@ -164,6 +177,9 @@ export const api = {
   },
 
   getPhoto: (id: number) => req<PhotoDetail>(`/api/photos/${id}`),
+
+  getGroup: (groupId: string) =>
+    req<{ group_id: string; count: number; members: PhotoBrief[] }>(`/api/group/${encodeURIComponent(groupId)}`),
 
   categoryCounts: (scope?: string) =>
     req<Record<string, number>>(`/api/category-counts${scope ? `?scope=${scope}` : ''}`),

@@ -26,11 +26,50 @@ IMAGE_EXTENSIONS: frozenset[str] = frozenset({
     ".jpg", ".jpeg", ".jpe", ".png", ".webp", ".tif", ".tiff", ".bmp",
     ".heic", ".heif", ".avif", ".jfif",
 })
-# RAW 扩展名（需要 rawpy）
+# RAW 扩展名（需要 rawpy）。覆盖主流相机厂商：
+# 尼康 NEF/NRW、佳能 CR3/CR2/CRW、索尼 ARW/SR2/SRF、富士 RAF、
+# 松下 RW2/RAW、徕卡 RWL/DNG、奥林巴斯 ORF、宾得 PEF/PTX、
+# 适马 X3F、三星 SRW、哈苏 3FR、飞思 IIQ、柯达 DCR/KDC、美能达 MRW 等。
 RAW_EXTENSIONS: frozenset[str] = frozenset({
-    ".cr2", ".cr3", ".nef", ".nrw", ".arw", ".srf", ".sr2", ".orf", ".raf",
-    ".rw2", ".pef", ".dng", ".raw", ".3fr", ".iiq", ".srw", ".x3f",
+    ".cr2", ".cr3", ".crw", ".nef", ".nrw", ".arw", ".srf", ".sr2", ".orf",
+    ".raf", ".rw2", ".rwl", ".pef", ".ptx", ".dng", ".raw", ".3fr", ".iiq",
+    ".srw", ".x3f", ".dcr", ".kdc", ".mrw", ".erf", ".mef", ".mos", ".rwz",
 })
+
+#: 已冲洗的照片格式：同目录同主文件名存在这些格式时，RAW 底片不再单独展示
+PHOTO_EXTENSIONS: frozenset[str] = frozenset({
+    ".jpg", ".jpeg", ".jpe", ".png", ".webp", ".tif", ".tiff", ".bmp",
+    ".heic", ".heif", ".avif", ".jfif",
+})
+
+
+def expand_formats(formats: str | None) -> list[str]:
+    """把逗号分隔的格式串展开为去点的扩展名列表。
+
+    ``raw`` 是聚合值，展开为所有 RAW 扩展名（对应前端「全部 RAW」选项）；
+    其余值原样保留（如 ``nef`` / ``jpg``）。大小写不敏感。
+    """
+    if not formats:
+        return []
+    out: list[str] = []
+    for raw in formats.split(","):
+        f = raw.strip().lower().lstrip(".")
+        if not f:
+            continue
+        if f == "raw":
+            out.extend(ext.lstrip(".") for ext in sorted(RAW_EXTENSIONS))
+        else:
+            out.append(f)
+    # 去重但保持顺序
+    return list(dict.fromkeys(out))
+
+
+def raw_has_sidecar_photo(path: Path, photo_keys: set[tuple[Path, str]]) -> bool:
+    """同目录是否存在与 RAW 主文件名相同的照片（扩展名不同）。
+
+    ``photo_keys`` 由 :func:`scan` 预先一次性构建，避免 O(n²) 逐文件比较。
+    """
+    return (path.parent, path.stem.casefold()) in photo_keys
 
 #: 元数据解析版本：EXIF 提取逻辑变更时递增，旧缓存自动失效
 META_VERSION = 3  # v3: 无 scipy 的 pHash + 缩略图优先生成
@@ -494,6 +533,20 @@ class Scanner:
                 for parent in p.parents
             )
         )
+
+        # 同目录「同名照片 + RAW 底片」只保留照片：如 DSC_0001.JPG 与
+        # DSC_0001.NEF 同时存在时，跳过 NEF（不解码、不入库、不占缩略图）。
+        # 底片仍可由「RAW 底片导出」从底片目录单独按文件名匹配导出。
+        photo_keys: set[tuple[Path, str]] = {
+            (p.parent, p.stem.casefold())
+            for p in files if p.suffix.lower() in PHOTO_EXTENSIONS
+        }
+        files = [
+            p for p in files
+            if p.suffix.lower() not in RAW_EXTENSIONS
+            or not raw_has_sidecar_photo(p, photo_keys)
+        ]
+
         stats = ScanStats(total=len(files))
         self.last_stats = stats
 

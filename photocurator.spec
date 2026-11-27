@@ -36,6 +36,10 @@ hiddenimports = [
     'pythonnet',
     'clr_loader',
     'webview.platforms.winforms',
+    # RAW / HEIC 解码（含原生 DLL，PyInstaller 需要显式收集）
+    'rawpy',
+    'imageio',
+    'pillow_heif',
 ]
 
 excludes = [

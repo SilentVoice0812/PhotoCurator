@@ -44,6 +44,8 @@ class ExportItem:
     reasons: list[str] = field(default_factory=list)
     comment: str | None = None
     review: dict[str, Any] | None = None
+    #: "photo"=照片本身；"raw"=按文件名匹配到的 RAW 底片（不写 XMP）
+    kind: str = "photo"
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -56,6 +58,7 @@ class ExportItem:
             "dims": {k: round(v, 2) for k, v in self.dims.items()},
             "reasons": self.reasons,
             "comment": self.comment,
+            "kind": self.kind,
         }
 
 
@@ -68,10 +71,18 @@ class ExportPlan:
     mode: str = "copy"
     conflicts: list[str] = field(default_factory=list)
     total_size: int = 0
+    #: 按文件名匹配到的 RAW 底片（独立导出，不写 XMP，不参与照片计数）
+    raw_items: list[ExportItem] = field(default_factory=list)
+    #: 未找到匹配底片的照片文件名
+    raw_missing: list[str] = field(default_factory=list)
 
     @property
     def count(self) -> int:
         return len(self.items)
+
+    @property
+    def raw_count(self) -> int:
+        return len(self.raw_items)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -82,6 +93,9 @@ class ExportPlan:
             "total_size": self.total_size,
             "total_size_mb": round(self.total_size / 1024 / 1024, 2),
             "items": [i.as_dict() for i in self.items],
+            "raw_count": self.raw_count,
+            "raw_missing": self.raw_missing[:50],
+            "raw_items": [i.as_dict() for i in self.raw_items[:100]],
         }
 
 
@@ -113,6 +127,7 @@ def build_plan(
     date_from: str | None = None,
     date_to: str | None = None,
     formats: str | None = None,
+    raw_source_dir: str | None = None,
 ) -> ExportPlan:
     """构建导出计划（不改动任何文件）。
 
@@ -147,7 +162,8 @@ def build_plan(
         where.append("REPLACE(SUBSTR(p.taken_at,1,10), ':', '-') <= ?")
         params.append(date_to[:10])
     if formats:
-        flist = [f.strip().lower() for f in formats.split(",") if f.strip()]
+        from .scanner import expand_formats
+        flist = expand_formats(formats)
         if flist:
             where.append(f"LOWER(p.format) IN ({','.join('?' for _ in flist)})")
             params.extend(flist)
@@ -219,7 +235,63 @@ def build_plan(
         plan.items.append(item)
         plan.total_size += int(r["size_bytes"] or 0)
 
+    # RAW 底片匹配：按主文件名（大小写不敏感）在底片目录递归查找，
+    # 一次性建索引，避免对每张照片重复遍历（底片目录可能有上万文件）。
+    if raw_source_dir:
+        _attach_raw_negs(plan, Path(raw_source_dir).expanduser())
+
     return plan
+
+
+def _attach_raw_negs(plan: ExportPlan, raw_root: Path) -> None:
+    """为已入选照片按主文件名匹配 RAW 底片，写入 ``plan.raw_items``。
+
+    底片目录不存在时静默跳过（只在 conficts 里提示一次）。匹配不上的照片
+    记入 ``raw_missing``，不阻断导出。
+    """
+    if not raw_root.is_dir():
+        plan.conflicts.append(f"RAW 底片目录不存在：{raw_root}")
+        return
+
+    from .scanner import RAW_EXTENSIONS  # 延迟导入避免循环
+
+    # 一次遍历建索引：主文件名(小写) -> RAW 路径。
+    # 同名多格式时按扩展名排序取第一个，保证结果稳定。
+    index: dict[str, Path] = {}
+    for p in sorted(raw_root.rglob("*")):
+        if p.is_file() and p.suffix.lower() in RAW_EXTENSIONS:
+            key = p.stem.casefold()
+            if key not in index:
+                index[key] = p
+
+    for item in plan.items:
+        stem = Path(item.rel_path).stem.casefold()
+        raw = index.get(stem)
+        if raw is None:
+            plan.raw_missing.append(item.rel_path)
+            continue
+        # 底片与照片同名不同扩展名，落到同一相对目录；避免覆盖已有文件
+        dst = item.dst.with_suffix(raw.suffix)
+        if dst.exists():
+            dst = unique_dst(dst)
+        raw_item = ExportItem(
+            photo_id=item.photo_id,
+            src=raw,
+            dst=dst,
+            rel_path=str(Path(item.rel_path).with_suffix(raw.suffix)),
+            total=item.total,
+            category=item.category,
+            dims=item.dims,
+            reasons=item.reasons,
+            comment=item.comment,
+            review=item.review,
+            kind="raw",
+        )
+        plan.raw_items.append(raw_item)
+        try:
+            plan.total_size += raw.stat().st_size
+        except OSError:
+            pass
 
 
 def _loads_dict(v: str | None) -> dict:
@@ -347,6 +419,7 @@ class ExportResult:
     moved: int = 0
     failed: int = 0
     sidecars: int = 0
+    raw_copied: int = 0
     errors: list[str] = field(default_factory=list)
     report_csv: str | None = None
     report_json: str | None = None
@@ -357,6 +430,7 @@ class ExportResult:
             "moved": self.moved,
             "failed": self.failed,
             "sidecars": self.sidecars,
+            "raw_copied": self.raw_copied,
             "errors": self.errors[:50],
             "report_csv": self.report_csv,
             "report_json": self.report_json,
@@ -414,6 +488,22 @@ def execute_export(
 
         if progress:
             progress(i, len(plan.items), item.src.name)
+
+    # RAW 底片：始终复制（即使 mode='move' 也只复制底片，不移动原底片），
+    # 不写 XMP、不计入照片复制数。
+    for raw_item in plan.raw_items:
+        try:
+            raw_item.dst.parent.mkdir(parents=True, exist_ok=True)
+            dst = unique_dst(raw_item.dst)
+            raw_item.dst = dst
+            shutil.copy2(raw_item.src, dst)
+            if dst.stat().st_size != raw_item.src.stat().st_size:
+                dst.unlink(missing_ok=True)
+                raise ExportError(f"底片复制校验失败：{raw_item.src.name}")
+            result.raw_copied += 1
+        except Exception as exc:
+            result.failed += 1
+            result.errors.append(f"底片 {raw_item.src.name}：{type(exc).__name__}: {exc}"[:300])
 
     if write_reports:
         result.report_csv = _write_csv(plan, target)

@@ -35,7 +35,25 @@ const FORMAT_OPTIONS = [
   { value: 'webp', label: 'WebP' },
   { value: 'tif', label: 'TIFF' },
   { value: 'bmp', label: 'BMP' },
-  { value: 'raw', label: 'RAW' },
+  { value: 'raw', label: '全部 RAW' },
+  { value: 'nef', label: 'NEF · 尼康' },
+  { value: 'nrw', label: 'NRW · 尼康' },
+  { value: 'cr3', label: 'CR3 · 佳能' },
+  { value: 'cr2', label: 'CR2 · 佳能' },
+  { value: 'crw', label: 'CRW · 佳能' },
+  { value: 'arw', label: 'ARW · 索尼' },
+  { value: 'sr2', label: 'SR2 · 索尼' },
+  { value: 'raf', label: 'RAF · 富士' },
+  { value: 'orf', label: 'ORF · 奥林巴斯' },
+  { value: 'rw2', label: 'RW2 · 松下' },
+  { value: 'rwl', label: 'RWL · 徕卡' },
+  { value: 'pef', label: 'PEF · 宾得' },
+  { value: 'ptx', label: 'PTX · 宾得' },
+  { value: 'dng', label: 'DNG · 通用' },
+  { value: 'x3f', label: 'X3F · 适马' },
+  { value: 'srw', label: 'SRW · 三星' },
+  { value: '3fr', label: '3FR · 哈苏' },
+  { value: 'iiq', label: 'IIQ · 飞思' },
 ]
 
 export default function App() {
@@ -66,6 +84,14 @@ export default function App() {
   const [dateTo, setDateTo] = useState('')
   const [formatFilter, setFormatFilter] = useState<string>('')
   const [showFormatMenu, setShowFormatMenu] = useState(false)
+  // 导出附带文件（用户勾选）：XMP sidecar 与 report.csv/json
+  const [writeSidecar, setWriteSidecar] = useState(true)
+  const [writeReports, setWriteReports] = useState(true)
+  // RAW 底片目录：按文件名匹配导出
+  const [rawSourceDir, setRawSourceDir] = useState('')
+  // 相似组堆叠展开时的成员数据（group_id -> 成员列表）
+  const [stackMembers, setStackMembers] = useState<Record<string, PhotoBrief[]>>({})
+  const [expandedStack, setExpandedStack] = useState<string | null>(null)
   const [threshold, setThreshold] = useState(70)
   const [job, setJob] = useState<JobState>({ running: false, stage: '', done: 0, total: 0, detail: '' })
   const [toast, setToast] = useState<{ text: string; kind?: 'ok' | 'error' } | null>(null)
@@ -256,6 +282,36 @@ export default function App() {
     }
   }
 
+  // 相似组堆叠：展开时按需加载组内成员（避免列表里预载全部成员）
+  const expandStack = async (groupId: string) => {
+    if (expandedStack === groupId) { setExpandedStack(null); return }
+    setExpandedStack(groupId)
+    if (stackMembers[groupId]) return
+    try {
+      const g = await api.getGroup(groupId)
+      setStackMembers((prev) => ({ ...prev, [groupId]: g.members }))
+    } catch (e) {
+      notify(String(e), 'error')
+    }
+  }
+
+  // 堆叠中选择某张作为导出代表：勾选它并取消同组其它成员的勾选
+  const chooseStackMember = (groupId: string, member: PhotoBrief) => {
+    const ids = new Set((stackMembers[groupId] || []).map((m) => m.id))
+    ids.add(member.id)
+    setSelected((prev) => {
+      const next = new Set<number>()
+      // 保留非本组的勾选
+      prev.forEach((id) => { if (!ids.has(id)) next.add(id) })
+      next.add(member.id)
+      return next
+    })
+    setActiveId(member.id)
+    api.getPhoto(member.id).then(setDetail).catch(() => {})
+    setExportMode('selected')
+    notify(`已选择 ${member.name} 作为该组导出代表`)
+  }
+
   // 右键菜单：查看详细信息（用已有 activeId 详情数据，未选中时先选中）
   const openInfo = (photo: PhotoBrief) => {
     setCtxMenu(null)
@@ -397,6 +453,7 @@ export default function App() {
         date_from: dateFrom || undefined,
         date_to: dateTo || undefined,
         formats: formatFilter || undefined,
+        raw_source_dir: rawSourceDir || undefined,
       })
       setPlan(p)
       setShowExport(true)
@@ -419,8 +476,11 @@ export default function App() {
         date_from: dateFrom || undefined,
         date_to: dateTo || undefined,
         formats: formatFilter || undefined,
+        raw_source_dir: rawSourceDir || undefined,
+        write_sidecar: writeSidecar,
+        write_reports: writeReports,
       })
-      notify(`导出完成：${r.copied + r.moved} 张${r.failed ? `，${r.failed} 失败` : ''}`)
+      notify(`导出完成：${r.copied + r.moved} 张照片${r.raw_copied ? ` + ${r.raw_copied} 张底片` : ''}${r.failed ? `，${r.failed} 失败` : ''}`)
       setShowExport(false)
     } catch (e) {
       notify(String(e), 'error')
@@ -428,6 +488,35 @@ export default function App() {
       setBusy(false)
     }
   }
+
+  // 相似组折叠：同组照片只显示一张顶部卡片（组内最优/最高分），
+  // 展开时在卡片下方列出组内全部成员供选择。
+  const displayPhotos = useMemo(() => {
+    const byGroup = new Map<string, PhotoBrief[]>()
+    for (const p of photos) {
+      if (p.group_id && p.group_size > 1) {
+        const arr = byGroup.get(p.group_id) || []
+        arr.push(p)
+        byGroup.set(p.group_id, arr)
+      }
+    }
+    const seen = new Set<string>()
+    const out: { photo: PhotoBrief; stack: PhotoBrief[] }[] = []
+    for (const p of photos) {
+      if (p.group_id && p.group_size > 1) {
+        if (seen.has(p.group_id)) continue
+        seen.add(p.group_id)
+        const members = (byGroup.get(p.group_id) || []).slice().sort((a, b) =>
+          (Number(b.is_group_best || 0) - Number(a.is_group_best || 0)) ||
+          ((b.total || 0) - (a.total || 0)) || a.id - b.id
+        )
+        out.push({ photo: members[0], stack: members })
+      } else {
+        out.push({ photo: p, stack: [] })
+      }
+    }
+    return out
+  }, [photos])
 
   const currentTemplate = useMemo(() => {
     if (!cfg || !detail?.category) return null
@@ -716,16 +805,18 @@ export default function App() {
               <div className="empty">尚无照片。请在第 01 步选择源目录并点击「开始扫描」。</div>
             ) : (
               <div className="photo-grid">
-                {photos.map((p) => {
+                {displayPhotos.map(({ photo: p, stack }) => {
                   const working = job.running && job.stage === 'analyze' && job.detail === p.name
                   const status = p.total != null
                     ? '已评分'
                     : working ? '评分中…'
                       : job.running && job.stage === 'scan' ? '发现中' : '待评分'
+                  const grouped = stack.length > 1
+                  const isOpen = grouped && expandedStack === p.group_id
                   return (
                   <article
                     key={p.id}
-                    className="photo"
+                    className={`photo${grouped ? ' is-stack' : ''}`}
                     data-selected={selected.has(p.id)}
                     data-excluded={excluded.has(p.id)}
                     onClick={() => toggleSelect(p.id)}
@@ -735,6 +826,9 @@ export default function App() {
                     }}
                   >
                     <div className="photo-frame">
+                      {/* 堆叠底层：错开露出 2 张，形成卡片叠放效果 */}
+                      {grouped && <span className="stack-layer stack-layer-2" />}
+                      {grouped && <span className="stack-layer stack-layer-1" />}
                       <img src={p.thumb_url} alt={p.name} loading="lazy" />
                       <button
                         className={`fav-btn${p.favorite ? ' is-fav' : ''}`}
@@ -743,10 +837,12 @@ export default function App() {
                         onClick={(e) => { e.stopPropagation(); toggleFavorite(p) }}
                       >{p.favorite ? '♥' : '♡'}</button>
                       <span className="photo-check">{selected.has(p.id) ? '✓' : ''}</span>
-                      {p.group_size > 1 && (
-                        <span className="group-flag">
-                          {p.is_group_best ? '最优' : '连拍'} · {p.group_size}
-                        </span>
+                      {grouped && (
+                        <button
+                          className={`stack-flag${isOpen ? ' is-open' : ''}`}
+                          title="展开相似组，选择导出哪一张"
+                          onClick={(e) => { e.stopPropagation(); expandStack(p.group_id!) }}
+                        >☰ {stack.length} 张相似{isOpen ? ' ▴' : ' ▾'}</button>
                       )}
                       <span className="photo-score">{p.total != null ? Math.round(p.total) : '—'}</span>
                       <span className="photo-status" data-state={working ? 'working' : p.total != null ? 'done' : 'pending'}>
@@ -757,13 +853,39 @@ export default function App() {
                       <div className="photo-name" title={p.rel_path}>{p.name}</div>
                       <div className="photo-sub">
                         {p.category && (
-                          <span className={`badge${p.is_group_best === 0 ? '' : ' badge-accent'}`}>
+                          <span className="badge badge-accent">
                             {cfg?.categories[p.category] || p.category}
                           </span>
                         )}
                         {p.width && <span>{p.width}×{p.height}</span>}
                       </div>
                     </div>
+                    {isOpen && (
+                      <div className="stack-tray" onClick={(e) => e.stopPropagation()}>
+                        <div className="stack-tray-head">
+                          相似组 · {stack.length} 张（顶部为最高分）
+                          <button className="icon-btn" onClick={() => setExpandedStack(null)}>✕</button>
+                        </div>
+                        <div className="stack-tray-items">
+                          {(stackMembers[p.group_id!] || stack).map((m) => (
+                            <button
+                              key={m.id}
+                              className={`stack-item${selected.has(m.id) ? ' is-picked' : ''}${m.id === p.id ? ' is-top' : ''}`}
+                              title={`${m.name} · ${m.total != null ? Math.round(m.total) : '—'} 分${m.id === p.id ? '（当前顶部）' : ''}`}
+                              onClick={() => chooseStackMember(p.group_id!, m)}
+                              onContextMenu={(e) => {
+                                e.preventDefault(); e.stopPropagation()
+                                setCtxMenu({ x: e.clientX, y: e.clientY, photo: m })
+                              }}
+                            >
+                              <img src={m.thumb_url} alt={m.name} loading="lazy" />
+                              <span>{m.total != null ? Math.round(m.total) : '—'}</span>
+                            </button>
+                          ))}
+                        </div>
+                        <div className="stack-tray-foot">点击某张设为该组导出代表</div>
+                      </div>
+                    )}
                   </article>
                   )
                 })}
@@ -864,6 +986,41 @@ export default function App() {
                   </div>
                 </div>
               )}
+
+              {/* RAW 底片：按文件名匹配导出 */}
+              <div className="export-card-row">
+                <div className="export-field" style={{ flex: 1 }}>
+                  <span className="field-label">RAW 底片目录（可选）</span>
+                  <div className="target-row">
+                    <input
+                      className="path-input" value={rawSourceDir}
+                      placeholder="D:\NIKON\NEF —— 按主文件名匹配，如 DSC_0001.JPG → DSC_0001.NEF"
+                      onChange={(e) => setRawSourceDir(e.target.value)}
+                    />
+                    <button className="btn btn-sm" onClick={async () => {
+                      const p = await pickFolder()
+                      if (p) setRawSourceDir(p)
+                      else notify('未能打开目录选择窗口', 'error')
+                    }}>浏览</button>
+                    {rawSourceDir && (
+                      <button className="btn btn-sm btn-quiet" onClick={() => setRawSourceDir('')}>清除</button>
+                    )}
+                  </div>
+                  <div className="export-hint">留空不导出底片；底片始终复制（不会移入回收站），也不写 XMP。</div>
+                </div>
+              </div>
+
+              {/* 附带文件：XMP sidecar 与 report 由用户勾选 */}
+              <div className="export-card-row export-options-row">
+                <label className="check-opt">
+                  <input type="checkbox" checked={writeSidecar} onChange={(e) => setWriteSidecar(e.target.checked)} />
+                  <span>导出 XMP 描述文件 <em>每张照片的评分/点评 sidecar</em></span>
+                </label>
+                <label className="check-opt">
+                  <input type="checkbox" checked={writeReports} onChange={(e) => setWriteReports(e.target.checked)} />
+                  <span>导出 report 报告 <em>report.csv / report.json</em></span>
+                </label>
+              </div>
 
               {cfg?.copy_mode === 'move' && (
                 <div className="warn-strip" style={{ margin: '0 0 14px' }}>
@@ -1134,7 +1291,15 @@ export default function App() {
               <p className="hint">
                 目标 <strong>{plan.target_dir}</strong> · 方式 <strong>{plan.mode === 'move' ? '移动（原图入回收站）' : '复制'}</strong>
                 {' '}· 共 <strong>{plan.count}</strong> 张 · {plan.total_size_mb} MB
+                {plan.raw_count > 0 && <> · 匹配 <strong>{plan.raw_count}</strong> 张 RAW 底片</>}
+                {' '}· XMP {writeSidecar ? '导出' : '不导出'} · 报告 {writeReports ? '导出' : '不导出'}
               </p>
+              {rawSourceDir && plan.raw_missing.length > 0 && (
+                <div className="warn-strip" style={{ marginTop: 0, marginBottom: 12 }}>
+                  <span>⚠</span>
+                  <div><b>{plan.raw_missing.length} 张照片未找到同名底片</b>（不影响照片导出）。</div>
+                </div>
+              )}
               {plan.conflicts.length > 0 && (
                 <div className="warn-strip" style={{ marginTop: 0, marginBottom: 16 }}>
                   <span>⚠</span>
@@ -1149,6 +1314,13 @@ export default function App() {
                       <td>{it.rel_path}</td>
                       <td>{cfg?.categories[it.category || ''] || it.category || '—'}</td>
                       <td className="num">{Math.round(it.total)}</td>
+                    </tr>
+                  ))}
+                  {plan.raw_items.slice(0, 60).map((it) => (
+                    <tr key={`raw-${it.photo_id}`} className="raw-row">
+                      <td>{it.rel_path} <span className="raw-tag">RAW 底片</span></td>
+                      <td>—</td>
+                      <td className="num">—</td>
                     </tr>
                   ))}
                 </tbody>
@@ -1299,6 +1471,11 @@ export default function App() {
           <div className="ctx-backdrop" onClick={() => setCtxMenu(null)} onContextMenu={(e) => { e.preventDefault(); setCtxMenu(null) }} />
           <div className="ctx-menu" style={{ left: ctxMenu.x, top: ctxMenu.y }}>
             <div className="ctx-title">{ctxMenu.photo.name}</div>
+            {ctxMenu.photo.group_id && ctxMenu.photo.group_size > 1 && (
+              <button onClick={() => { expandStack(ctxMenu.photo.group_id!); setCtxMenu(null) }}>
+                展开相似组（{ctxMenu.photo.group_size} 张） <span>选择导出哪一张</span>
+              </button>
+            )}
             <button onClick={() => openInfo(ctxMenu.photo)}>
               图片详细信息 <span>拍摄参数 · 文件大小</span>
             </button>

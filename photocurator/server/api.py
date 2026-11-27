@@ -38,7 +38,7 @@ from ..llm.prompts import PROMPT_VERSION
 from ..pipeline.dedup import PhotoRef, group_similar, parse_exif_datetime
 from ..pipeline.exporter import build_plan, execute_export
 from ..pipeline.orchestrator import Pipeline
-from ..pipeline.scanner import extract_exif, make_thumb, open_image
+from ..pipeline.scanner import expand_formats, extract_exif, make_thumb, open_image
 from ..scoring.classifier import classifier_status
 from ..scoring.deterministic import template_suggestions
 from ..scoring.fusion import spearman
@@ -111,6 +111,8 @@ class ExportPlanIn(BaseModel):
     date_from: str | None = None
     date_to: str | None = None
     formats: str | None = None
+    #: RAW 底片目录：按主文件名匹配，匹配到的底片一并复制到目标目录
+    raw_source_dir: str | None = None
 
 
 class ExportRunIn(BaseModel):
@@ -125,6 +127,7 @@ class ExportRunIn(BaseModel):
     date_from: str | None = None
     date_to: str | None = None
     formats: str | None = None
+    raw_source_dir: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -396,8 +399,8 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             )
             params.append(date_to[:10])
         if formats:
-            # 逗号分隔的格式列表，如 "jpg,png"
-            flist = [f.strip().lower() for f in formats.split(",") if f.strip()]
+            # 逗号分隔的格式列表，如 "jpg,png"；raw 聚合值展开为所有 RAW 扩展名
+            flist = expand_formats(formats)
             if flist:
                 where.append(
                     f"LOWER(p.format) IN ({','.join('?' for _ in flist)})"
@@ -484,6 +487,33 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             params,
         )
         return {str(r["category"]): int(r["n"]) for r in rows if r["category"]}
+
+    # ---- 相似组：返回组内全部成员，供缩略图堆叠展开时加载 ----
+    @app.get("/api/group/{group_id}")
+    def get_group(group_id: str) -> dict[str, Any]:
+        rows = state.db.query(
+            """
+            SELECT p.id, p.path, p.rel_path, p.thumb_path, p.width, p.height, p.format,
+                   p.size_bytes, p.taken_at, p.favorite, p.camera,
+                   a.total, a.dims, a.category, a.reasons, a.group_id, a.is_group_best,
+                   o.decision, o.note
+            FROM group_members gm
+            JOIN photos p ON p.id = gm.photo_id
+            LEFT JOIN assessments a ON a.photo_id = p.id
+            LEFT JOIN overrides o ON o.photo_id = p.id
+            WHERE gm.group_id = ?
+            ORDER BY a.is_group_best DESC, a.total DESC, p.id ASC
+            """,
+            (group_id,),
+        )
+        members = []
+        for r in rows:
+            brief = _photo_brief({
+                **dict(r),
+                "group_size": len(rows),
+            })
+            members.append(brief)
+        return {"group_id": group_id, "count": len(members), "members": members}
 
     # ---- 单张详情 ----
     @app.get("/api/photos/{photo_id}")
@@ -746,6 +776,7 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             date_from=payload.date_from,
             date_to=payload.date_to,
             formats=payload.formats,
+            raw_source_dir=payload.raw_source_dir,
         )
         return plan.as_dict()
 
@@ -765,6 +796,7 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             date_from=payload.date_from,
             date_to=payload.date_to,
             formats=payload.formats,
+            raw_source_dir=payload.raw_source_dir,
         )
         if not plan.items:
             raise HTTPException(400, "没有符合条件的照片")
