@@ -80,6 +80,9 @@ class ConfigIn(BaseModel):
     llm_model: str | None = None
     llm_api_key: str | None = None
     llm_top_n: int | None = None
+    #: 用户主动勾选才把配置（含 Key）写入本机 settings.json；默认不落盘
+    remember_key: bool = False
+    remember_config: bool = False
 
 
 class OverrideIn(BaseModel):
@@ -124,6 +127,12 @@ class AppState:
     def __init__(self) -> None:
         self.cfg: AppConfig = load_config()
         self.cfg.ensure_dirs()
+        # 载入用户主动保存的本机设置（含可选记住的 API Key）。
+        # 环境变量里的 Key 优先，保证 CI/服务器部署不被本机文件覆盖。
+        from ..config import apply_settings
+        apply_settings(self.cfg, self.cfg.home)
+        if self.cfg.source_dir and Path(self.cfg.source_dir).is_dir():
+            self.source_root = str(Path(self.cfg.source_dir).resolve())
         self.db = Database(self.cfg.db_path)
         self.pipeline = Pipeline(self.cfg, self.db)
         self.provider: OpenAICompatProvider | None = None
@@ -169,7 +178,11 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
     @app.get("/api/config")
     def get_config() -> dict[str, Any]:
         c = state.cfg
+        from ..config import load_settings
+        saved = load_settings(c.home)
         return {
+            "remember_key": bool(saved.get("llm_api_key")),
+            "remember_config": bool(saved),
             "source_dir": str(c.source_dir) if c.source_dir else None,
             "target_dir": str(c.target_dir) if c.target_dir else None,
             "default_target_dir": str(c.default_target_dir),
@@ -219,6 +232,16 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         if payload.llm_top_n is not None:
             c.llm_top_n = max(1, payload.llm_top_n)
         state.set_provider()
+        # 用户显式勾选「记住」才落盘；Key 未勾选时从待保存字典剔除。
+        if payload.remember_key or payload.remember_config:
+            from ..config import load_settings, save_settings
+            saved = load_settings(c.home)
+            for k in ("source_dir", "target_dir", "copy_mode", "use_models", "use_llm",
+                      "llm_base_url", "llm_model", "llm_top_n"):
+                saved[k] = str(getattr(c, k)) if k in ("source_dir", "target_dir") else getattr(c, k)
+            if payload.remember_key:
+                saved["llm_api_key"] = c.llm_api_key
+            save_settings(saved, c.home)
         return {"ok": True, "llm_has_key": bool(c.llm_api_key)}
 
     # ---- 状态 ----
@@ -305,12 +328,28 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         decision: str | None = None,
         group_best_only: bool = False,
         sort: str = "total",
+        scope: str = "source",
     ) -> dict[str, Any]:
+        """照片列表。
+
+        ``scope``：
+        - ``source``  ：仅当前源目录（扫描/筛选时，默认）；
+        - ``history`` ：全库所有**已评分**照片，跨目录（历史评分入口）；
+        - ``favorite``：全库所有**收藏**照片，跨目录。
+
+        历史/收藏模式强制走 LIMIT/OFFSET 分页，前端只渲染当前页，
+        避免照片量大时一次性载入全部导致卡顿或占用大内存。
+        """
         where: list[str] = []
         params: list[Any] = []
-        if state.source_root:
-            where.append("p.source_root = ?")
-            params.append(state.source_root)
+        if scope == "favorite":
+            where.append("p.favorite = 1")
+        elif scope == "history":
+            where.append("a.total IS NOT NULL")
+        else:
+            if state.source_root:
+                where.append("p.source_root = ?")
+                params.append(state.source_root)
         if category:
             where.append("a.category = ?")
             params.append(category)
@@ -329,6 +368,9 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             order = "a.total DESC"
         elif sort == "name":
             order = "p.rel_path ASC"
+        elif sort == "recent":
+            # 历史/收藏默认「最近评分优先」，用 assessments 更新时间倒序
+            order = "a.updated_at DESC, p.id DESC"
         else:
             order = "p.id ASC"
 
@@ -342,7 +384,8 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             SELECT p.id, p.path, p.rel_path, p.thumb_path, p.width, p.height, p.format,
                    p.size_bytes, p.taken_at, p.camera, p.iso, p.aperture, p.shutter, p.focal_length,
                    a.total, a.dims, a.category, a.reasons, a.group_id, a.is_group_best,
-                   o.decision, o.category AS ov_category, o.note,
+                   a.updated_at AS scored_at,
+                   p.favorite, o.decision, o.category AS ov_category, o.note,
                    COALESCE(gm.cnt, 0) AS group_size
             FROM photos p
             LEFT JOIN assessments a ON a.photo_id=p.id
@@ -372,10 +415,14 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
 
     # ---- 分类计数（不受当前过滤条件影响，供分类标签显示）----
     @app.get("/api/category-counts")
-    def category_counts() -> dict[str, Any]:
+    def category_counts(scope: str = "source") -> dict[str, Any]:
         where: list[str] = []
         params: list[Any] = []
-        if state.source_root:
+        if scope == "favorite":
+            where.append("p.favorite = 1")
+        elif scope == "history":
+            where.append("a.total IS NOT NULL")
+        elif state.source_root:
             where.append("p.source_root = ?")
             params.append(state.source_root)
         clause = (" WHERE " + " AND ".join(where)) if where else ""
@@ -486,6 +533,7 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             "reasons": _loads_list(row["reasons"]),
             "group_id": row["group_id"],
             "is_group_best": row["is_group_best"],
+            "favorite": bool(row["favorite"]),
             "decision": row["decision"],
             "note": row["note"],
             "sub_scores": sub,
@@ -551,7 +599,35 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
                 "UPDATE assessments SET category=?, updated_at=strftime('%s','now') WHERE photo_id=?",
                 (payload.category, payload.photo_id),
             )
+        # 人工覆写分数同样要落到 assessments（排序/导出/显示都读它），
+        # 只写 overrides 表会导致界面分数不变、导出仍按旧分数筛选。
+        if payload.total_score is not None:
+            state.db.execute(
+                "UPDATE assessments SET total=?, updated_at=strftime('%s','now') WHERE photo_id=?",
+                (payload.total_score, payload.photo_id),
+            )
         return {"ok": True}
+
+    # ---- 收藏 ----
+    @app.post("/api/favorite/{photo_id}")
+    def toggle_favorite(photo_id: int) -> dict[str, Any]:
+        row = state.db.query_one("SELECT id FROM photos WHERE id=?", (photo_id,))
+        if row is None:
+            raise HTTPException(404, "照片不存在")
+        value = state.db.toggle_favorite(photo_id)
+        return {"ok": True, "favorite": value}
+
+    # ---- 历史评分统计（跨目录，供入口角标）----
+    @app.get("/api/history/stats")
+    def history_stats() -> dict[str, Any]:
+        return {
+            "scored": int(state.db.scalar(
+                "SELECT COUNT(*) FROM assessments WHERE total IS NOT NULL"
+            ) or 0),
+            "favorite": int(state.db.scalar(
+                "SELECT COUNT(*) FROM photos WHERE favorite=1"
+            ) or 0),
+        }
 
     # ---- 大模型 ----
     @app.get("/api/llm/health")
@@ -699,6 +775,7 @@ def _photo_brief(r) -> dict[str, Any]:
         "group_id": r["group_id"],
         "is_group_best": r["is_group_best"],
         "group_size": int(r["group_size"] or 0),
+        "favorite": bool(r["favorite"]) if "favorite" in r.keys() else False,
         "decision": r["decision"],
         "note": r["note"],
     }

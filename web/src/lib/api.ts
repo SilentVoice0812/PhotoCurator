@@ -22,6 +22,8 @@ export interface PhotoBrief {
   group_size: number
   decision: string | null
   note: string | null
+  favorite: boolean
+  scored_at: number | null
 }
 
 export interface Suggestion { tool: string; param: string; value: string; reason: string; priority: number }
@@ -52,6 +54,7 @@ export interface PhotoDetail {
   is_group_best: number | null
   decision: string | null
   note: string | null
+  favorite: boolean
   sub_scores: Record<string, number | null>
   suggestions: Suggestion[]
   llm_review: LlmReview | null
@@ -71,6 +74,8 @@ export interface AppConfig {
   llm_model: string
   llm_has_key: boolean
   llm_top_n: number
+  remember_key: boolean
+  remember_config: boolean
   home: string
   presets: { label: string; base_url: string; model: string }[]
   categories: Record<string, string>
@@ -160,7 +165,13 @@ export const api = {
 
   getPhoto: (id: number) => req<PhotoDetail>(`/api/photos/${id}`),
 
-  categoryCounts: () => req<Record<string, number>>('/api/category-counts'),
+  categoryCounts: (scope?: string) =>
+    req<Record<string, number>>(`/api/category-counts${scope ? `?scope=${scope}` : ''}`),
+
+  historyStats: () => req<{ scored: number; favorite: number }>('/api/history/stats'),
+
+  toggleFavorite: (id: number) =>
+    req<{ ok: boolean; favorite: boolean }>(`/api/favorite/${id}`, { method: 'POST' }),
 
   setOverride: (payload: Record<string, unknown>) =>
     req<{ ok: boolean }>('/api/override', {

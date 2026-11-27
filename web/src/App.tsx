@@ -35,6 +35,11 @@ export default function App() {
   const [photoTotal, setPhotoTotal] = useState(0)
   const [catCounts, setCatCounts] = useState<Record<string, number>>({})
   const [detail, setDetail] = useState<PhotoDetail | null>(null)
+  // 视图：默认「历史评分」（全库已评分），扫描后切到 source，可切到收藏
+  const [view, setView] = useState<'source' | 'history' | 'favorite'>('history')
+  const [histStats, setHistStats] = useState<{ scored: number; favorite: number }>({ scored: 0, favorite: 0 })
+  const [page, setPage] = useState(0)
+  const PAGE_SIZE = 60
   const [selected, setSelected] = useState<Set<number>>(new Set())
   const [activeId, setActiveId] = useState<number | null>(null)
   const [exportMode, setExportMode] = useState<'threshold' | 'selected'>('threshold')
@@ -46,6 +51,7 @@ export default function App() {
   const [toast, setToast] = useState<{ text: string; kind?: 'ok' | 'error' } | null>(null)
   const [showExport, setShowExport] = useState(false)
   const [showLlm, setShowLlm] = useState(false)
+  const [rememberKey, setRememberKey] = useState(false)
   const [showSpec, setShowSpec] = useState(false)
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; photo: PhotoBrief } | null>(null)
   const [showInfo, setShowInfo] = useState(false)
@@ -54,6 +60,7 @@ export default function App() {
   const [lightboxPan, setLightboxPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
   const dragRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null)
   const [plan, setPlan] = useState<ExportPlanResponse | null>(null)
+  const [scoreOverride, setScoreOverride] = useState('')
   const [busy, setBusy] = useState(false)
   const toastTimer = useRef<number | null>(null)
   const wasRunning = useRef(false)
@@ -72,7 +79,10 @@ export default function App() {
 
   // 初始加载配置
   useEffect(() => {
-    api.getConfig().then(setCfg).catch((e) => notify(String(e), 'error'))
+    api.getConfig().then((c) => {
+      setCfg(c)
+      setRememberKey(!!c.remember_key)
+    }).catch((e) => notify(String(e), 'error'))
   }, [notify])
 
   // 进度轮询
@@ -83,21 +93,44 @@ export default function App() {
     return () => window.clearInterval(t)
   }, [])
 
-  // 拉取照片列表
+  // 拉取照片列表：历史/收藏视图跨目录分页，source 视图只看当前源目录。
+  // 始终从第 0 页重新加载；「加载更多」单独走 loadMore 追加，避免重复渲染整页。
   const refreshPhotos = useCallback(async () => {
     try {
+      const scope = view === 'source' ? 'source' : view
+      setPage(0)
       const r = await api.listPhotos({
-        limit: 300,
+        limit: PAGE_SIZE, offset: 0, scope,
+        sort: view === 'source' ? 'total' : 'recent',
         category: filterCat || undefined,
         min_score: minScore > 0 ? minScore : undefined,
       })
       setPhotos(r.items)
       setPhotoTotal(r.total)
-      api.categoryCounts().then(setCatCounts).catch(() => {})
+      api.categoryCounts(scope).then(setCatCounts).catch(() => {})
+      api.historyStats().then(setHistStats).catch(() => {})
     } catch (e) {
       notify(String(e), 'error')
     }
-  }, [filterCat, minScore, notify])
+  }, [view, filterCat, minScore, notify])
+
+  // 加载更多：追加下一页，不重新渲染整页历史
+  const loadMore = useCallback(async () => {
+    try {
+      const scope = view === 'source' ? 'source' : view
+      const nextPage = page + 1
+      const r = await api.listPhotos({
+        limit: PAGE_SIZE, offset: nextPage * PAGE_SIZE, scope,
+        sort: view === 'source' ? 'total' : 'recent',
+        category: filterCat || undefined,
+        min_score: minScore > 0 ? minScore : undefined,
+      })
+      setPhotos((prev) => [...prev, ...r.items])
+      setPage(nextPage)
+    } catch (e) {
+      notify(String(e), 'error')
+    }
+  }, [view, page, filterCat, minScore, notify])
 
   useEffect(() => { refreshPhotos() }, [refreshPhotos])
 
@@ -119,7 +152,12 @@ export default function App() {
   useEffect(() => {
     if (activeId == null) { setDetail(null); return }
     let alive = true
-    api.getPhoto(activeId).then((d) => { if (alive) setDetail(d) }).catch(() => { if (alive) setDetail(null) })
+    api.getPhoto(activeId).then((d) => {
+      if (alive) {
+        setDetail(d)
+        setScoreOverride(d.total != null ? String(Math.round(d.total)) : '')
+      }
+    }).catch(() => { if (alive) setDetail(null) })
     return () => { alive = false }
   }, [activeId])
 
@@ -128,6 +166,7 @@ export default function App() {
     if (activeId == null) return
     const d = await api.getPhoto(activeId)
     setDetail(d)
+    setScoreOverride(d.total != null ? String(Math.round(d.total)) : '')
     refreshPhotos()
   }, [activeId, refreshPhotos])
 
@@ -141,6 +180,32 @@ export default function App() {
       setActiveId(ids.length ? ids[ids.length - 1] : null)
       return next
     })
+  }
+
+  const clearSelection = () => {
+    setSelected(new Set())
+    setActiveId(null)
+    setDetail(null)
+  }
+
+  // 收藏：乐观更新列表与详情，失败时回滚提示
+  const toggleFavorite = async (p: PhotoBrief) => {
+    const next = !p.favorite
+    setPhotos((prev) => prev.map((x) => x.id === p.id ? { ...x, favorite: next } : x))
+    setDetail((d) => d && d.id === p.id ? { ...d, favorite: next } : d)
+    setHistStats((s) => ({
+      ...s,
+      favorite: Math.max(0, s.favorite + (next ? 1 : -1)),
+    }))
+    try {
+      const r = await api.toggleFavorite(p.id)
+      if (r.favorite !== next) throw new Error('收藏状态未生效')
+      // 收藏视图里取消收藏 → 从当前列表移除
+      if (view === 'favorite' && !next) refreshPhotos()
+    } catch (e) {
+      setPhotos((prev) => prev.map((x) => x.id === p.id ? { ...x, favorite: p.favorite } : x))
+      notify(String(e), 'error')
+    }
   }
 
   const toggleExclude = async (id: number) => {
@@ -215,6 +280,15 @@ export default function App() {
   const startScan = async () => {
     try {
       setBusy(true)
+      // 点击扫描 = 清空页面：清掉上一轮勾选/详情/排除状态，切到 source 视图
+      // 否则换目录后 selected 里残留旧照片 id，导出数量会显示错。
+      setSelected(new Set())
+      setExcluded(new Set())
+      setActiveId(null)
+      setDetail(null)
+      setView('source')
+      setFilterCat('')
+      setMinScore(0)
       await api.setConfig({
         source_dir: cfg?.source_dir,
         target_dir: effectiveTarget,
@@ -460,7 +534,24 @@ export default function App() {
             <div className="sec-head">
               <span className="sec-kicker">02 · 03</span>
               <h2 className="sec-title">扫描 · 评分 · 筛选</h2>
-              <span className="sec-note">{photoTotal} 张已评分</span>
+              <span className="sec-note">{photoTotal} 张{view === 'source' ? '（当前目录）' : view === 'favorite' ? '收藏' : '历史评分'}</span>
+            </div>
+
+            {/* 视图切换：历史评分（默认）/ 收藏 / 当前扫描结果 */}
+            <div className="control-row view-switch" style={{ margin: '4px 0 12px' }}>
+              <button
+                className="chip" aria-pressed={view === 'history'}
+                onClick={() => setView('history')}
+              >历史评分 <span className="chip-count">{histStats.scored}</span></button>
+              <button
+                className="chip" aria-pressed={view === 'favorite'}
+                onClick={() => setView('favorite')}
+              >♥ 收藏 <span className="chip-count">{histStats.favorite}</span></button>
+              <button
+                className="chip" aria-pressed={view === 'source'}
+                onClick={() => setView('source')}
+              >当前扫描</button>
+              <span className="view-hint">启动默认显示历史评分，点击「开始扫描」切换到本次结果</span>
             </div>
 
             {job.running && (
@@ -512,6 +603,10 @@ export default function App() {
               {minScore > 0 && (
                 <button className="btn btn-sm btn-quiet" onClick={() => setMinScore(0)}>清除</button>
               )}
+              <button
+                className="btn btn-sm btn-quiet" style={{ marginLeft: 'auto' }}
+                disabled={selected.size === 0} onClick={clearSelection}
+              >取消全选{selected.size > 0 ? ` (${selected.size})` : ''}</button>
             </div>
 
             {photos.length === 0 ? (
@@ -538,6 +633,12 @@ export default function App() {
                   >
                     <div className="photo-frame">
                       <img src={p.thumb_url} alt={p.name} loading="lazy" />
+                      <button
+                        className={`fav-btn${p.favorite ? ' is-fav' : ''}`}
+                        title={p.favorite ? '取消收藏' : '收藏'}
+                        aria-label={p.favorite ? '取消收藏' : '收藏'}
+                        onClick={(e) => { e.stopPropagation(); toggleFavorite(p) }}
+                      >{p.favorite ? '♥' : '♡'}</button>
                       <span className="photo-check">{selected.has(p.id) ? '✓' : ''}</span>
                       {p.group_size > 1 && (
                         <span className="group-flag">
@@ -563,6 +664,13 @@ export default function App() {
                   </article>
                   )
                 })}
+              </div>
+            )}
+            {photos.length > 0 && photos.length < photoTotal && (
+              <div className="load-more-row">
+                <button className="btn" onClick={loadMore}>
+                  加载更多（已显示 {photos.length} / {photoTotal}）
+                </button>
               </div>
             )}
           </section>
@@ -632,9 +740,9 @@ export default function App() {
                   <button className="btn btn-sm" onClick={() => { setLightboxId(detail.id); resetView() }}>全屏预览</button>
                   <button
                     className="btn btn-sm btn-primary"
-                    disabled={busy || !cfg?.llm_has_key}
-                    onClick={() => reviewOne(detail.id)}
-                    title={cfg?.llm_has_key ? '用大模型点评当前这张照片' : '请先在设置中配置 API Key'}
+                    disabled={busy}
+                    onClick={() => cfg?.llm_has_key ? reviewOne(detail.id) : setShowLlm(true)}
+                    title={cfg?.llm_has_key ? '用大模型点评当前这张照片' : '未配置 Key，点击前往设置'}
                   >
                     {detail.llm_review ? '重新 AI 点评' : 'AI 点评'}
                   </button>
@@ -759,6 +867,48 @@ export default function App() {
                     ))}
                   </select>
                 </div>
+                <div className="override-row" style={{ marginTop: 8 }}>
+                  <input
+                    className="path-input" type="number" min={0} max={100}
+                    style={{ width: 100 }} value={scoreOverride}
+                    placeholder="总分"
+                    onChange={(e) => setScoreOverride(e.target.value)}
+                  />
+                  <span className="insp-sub" style={{ flex: 1 }}>0–100 分，覆写后排序/导出按此分数</span>
+                  <button
+                    className="btn btn-sm btn-primary" disabled={!scoreOverride}
+                    onClick={async () => {
+                      const v = Number(scoreOverride)
+                      if (!Number.isFinite(v) || v < 0 || v > 100) {
+                        notify('分数需在 0–100 之间', 'error'); return
+                      }
+                      try {
+                        await api.setOverride({
+                          photo_id: detail.id, decision: detail.decision || 'unset',
+                          category: detail.category || undefined, total_score: v,
+                        })
+                        notify(`总分已覆写为 ${v}`)
+                        reloadDetail()
+                      } catch (e) { notify(String(e), 'error') }
+                    }}
+                  >覆写分数</button>
+                  {detail.total != null && (
+                    <button className="btn btn-sm btn-quiet"
+                      onClick={async () => {
+                        try {
+                          // 用 null 清除覆写：后端会把 assessments 分数恢复到算法值需重算，
+                          // 这里直接触发一次单张重评不可行，改为提示用户重新扫描。
+                          await api.setOverride({
+                            photo_id: detail.id, decision: detail.decision || 'unset',
+                            category: detail.category || undefined,
+                          })
+                          notify('已清除分数覆写记录，重新扫描可恢复算法分')
+                          reloadDetail()
+                        } catch (e) { notify(String(e), 'error') }
+                      }}
+                    >清除</button>
+                  )}
+                </div>
               </div>
             </>
           )}
@@ -876,8 +1026,15 @@ export default function App() {
                   placeholder={cfg.llm_has_key ? '已配置（留空则保持不变）' : 'sk-...'}
                   onChange={(e) => setCfg((c) => c ? { ...c, llm_api_key: e.target.value } : c)}
                 />
+                <label className="remember-key" style={{ marginTop: 10 }}>
+                  <input type="checkbox" checked={rememberKey}
+                    onChange={(e) => setRememberKey(e.target.checked)} />
+                  <span>记住 API Key（写入本机配置，重启后 AI 点评可直接用）</span>
+                </label>
                 <div className="insp-sub" style={{ marginTop: 6 }}>
-                  Key 仅保存在服务端内存中，不写入数据库与配置文件；重启后需重新填写。
+                  {rememberKey
+                    ? 'Key 将以 0600 权限保存在本机 ~/.photocurator/settings.json，不会上传或写入数据库。'
+                    : '默认仅保存在服务端内存，重启后需重新填写；勾选「记住」可免重填。'}
                 </div>
               </div>
             </div>
@@ -888,8 +1045,9 @@ export default function App() {
                   await api.setConfig({
                     llm_base_url: cfg.llm_base_url, llm_model: cfg.llm_model,
                     llm_api_key: (cfg as any).llm_api_key, use_llm: cfg.use_llm,
+                    remember_key: rememberKey,
                   })
-                  notify('已保存')
+                  notify(rememberKey ? '已保存，Key 将在本机保留' : '已保存')
                   setShowLlm(false)
                 } catch (e) { notify(String(e), 'error') }
               }}>保存</button>

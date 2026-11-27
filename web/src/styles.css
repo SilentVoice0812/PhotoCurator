@@ -410,6 +410,26 @@ button { cursor: pointer; }
 .lightbox-nav:disabled { opacity: .25; cursor: not-allowed; }
 .lightbox-hint { text-align: center; padding: var(--s3); font-size: 11px; color: var(--ink-300); }
 
+/* ---- 视图切换 / 收藏 / 分页（历史评分）---- */
+.view-switch { gap: 8px; align-items: center; }
+.view-switch .chip[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.view-hint { font-size: 11px; color: var(--text-3); margin-left: 8px; }
+
+.fav-btn {
+  position: absolute; top: 8px; right: 8px; z-index: 3;
+  width: 28px; height: 28px; border-radius: 50%;
+  border: 1px solid rgba(255,255,255,.55); background: rgba(0,0,0,.32);
+  color: #fff; font-size: 17px; line-height: 1; cursor: pointer;
+  display: grid; place-items: center; padding: 0; transition: transform .12s var(--ease), background .12s;
+}
+.fav-btn:hover { transform: scale(1.12); background: rgba(0,0,0,.5); }
+.fav-btn.is-fav { color: #ff5b7f; background: rgba(0,0,0,.45); border-color: rgba(255,91,127,.7); }
+
+.load-more-row { display: flex; justify-content: center; padding: var(--s5) 0 var(--s8); }
+
+.remember-key { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-2); cursor: pointer; }
+.remember-key input { accent-color: var(--accent); }
+
 .toast {
   position: fixed; left: 50%; bottom: 72px; transform: translateX(-50%);
   background: var(--ink-900); color: var(--paper); padding: 10px 18px;

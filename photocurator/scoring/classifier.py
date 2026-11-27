@@ -31,7 +31,7 @@ from .templates import (
 
 log = logging.getLogger(__name__)
 
-CLASSIFIER_VERSION = "CLIP-v3"
+CLASSIFIER_VERSION = "CLIP-v4"
 
 #: 分类器判定置信度低于此值时，标记为「待确认」，不强行归类
 LOW_CONFIDENCE = 0.35
@@ -286,15 +286,33 @@ def heuristic_classify(img: Image.Image) -> ClassificationResult:
         + (0.25 if f.face_count == 0 else 0.0)
     )
     # 风景：天空 + 绿色 + 高饱和 + 中低细节密度
-    scores["landscape"] = 0.10 + f.sky_ratio * 1.5 + f.green_ratio * 1.2 + f.saturation * 0.6
-    # 建筑：低饱和 + 高边缘密度（直线结构）+ 少天空
+    # 注意：树林/湖泊这类「满屏绿植」画面的边缘密度也很高（树叶），但不能
+    # 因此判成微距或建筑，所以这里对高绿色额外加权。
+    green_scene = f.green_ratio > 0.35
+    # 有人脸时不做「满屏绿植」加成——否则泼水/树下人像会因背景绿被判成风景。
+    # 花瓣色块明确时（花草特写）不叠加绿植加成，否则花草会被判成风景
+    green_landscape = green_scene and f.face_count == 0 and f.petal_ratio <= 0.04
+    scores["landscape"] = (
+        0.10 + f.sky_ratio * 1.5 + f.green_ratio * 1.2 + f.saturation * 0.6
+        + (0.85 * f.green_ratio if green_landscape else 0.0)
+    )
+    # 建筑：低饱和 + 高边缘密度（直线结构）+ 少天空。
+    # 硬约束：大量绿色植被或已检出人脸时不可能是建筑（水花/树冠同样有高边缘密度）。
     scores["architecture"] = 0.05 + f.edge_density * 4.0 + (1 - f.saturation) * 0.6
+    if green_scene:
+        scores["architecture"] -= 1.30 * f.green_ratio
+    if f.face_count > 0:
+        scores["architecture"] -= 1.10
     # 夜景：暗 + 高对比 + 高光点
     scores["night"] = 0.05 + f.dark_ratio * 1.4 + f.highlight_ratio * 2.5 + (1 - f.brightness) * 0.8
     # 街拍：中等细节 + 中等饱和 + 不居中的强对比
     scores["street"] = 0.15 + f.edge_density * 1.8 + f.contrast * 0.6 - abs(f.saturation - 0.4) * 0.4
-    # 微距：高细节密度 + 高饱和 + 极低天空
+    # 微距：高细节密度 + 高饱和 + 极低天空。
+    # 但「满屏绿植」（树林、草丛）同样高边缘密度，绝非微距；真微距是单个
+    # 小物体的极近特写，主体占比大、背景虚化，绿色占比通常不高。
     scores["macro"] = 0.02 + f.edge_density * 3.0 + f.saturation * 0.8 + (1 - f.sky_ratio) * 0.3
+    if green_scene:
+        scores["macro"] -= 1.40 * f.green_ratio
     scores["general"] = 0.30
 
     # ---- 判别式修正：解决「cos 被判成人像」「街拍被判成夜景」两类混淆 ----
@@ -320,9 +338,10 @@ def heuristic_classify(img: Image.Image) -> ClassificationResult:
     # 建筑/街拍/风景 → 边缘密度高。
     smooth_subject = f.edge_density < 0.035
 
-    # 1) 人像 / cos：有人脸
-    if skin_high:
-        scores["portrait"] += 0.95
+    # 1) 人像 / cos：有人脸（YuNet 硬检出优先，肤色阈值只是兜底）
+    has_face = skin_high or f.face_count > 0
+    if has_face:
+        scores["portrait"] += 0.95 if skin_high else 0.75
         scores["general"] -= 0.35
         scores["landscape"] -= 0.55
         scores["architecture"] -= 0.55
@@ -343,8 +362,9 @@ def heuristic_classify(img: Image.Image) -> ClassificationResult:
         scores["portrait"] -= 0.40
         scores["street"] -= 0.30
 
-    # 4) 建筑：规则网格（高边缘密度）+ 无肤色 + 有天空
-    if f.edge_density > 0.03 and f.skin_ratio < 0.05 and f.sky_ratio > 0.05:
+    # 4) 建筑：规则网格（高边缘密度）+ 无肤色 + 有天空 + 无大片绿色/人脸
+    if (f.edge_density > 0.03 and f.skin_ratio < 0.05 and f.sky_ratio > 0.05
+            and not green_scene and f.face_count == 0):
         scores["architecture"] += 0.95
         scores["landscape"] -= 0.35
         scores["street"] -= 0.45
@@ -364,11 +384,19 @@ def heuristic_classify(img: Image.Image) -> ClassificationResult:
         scores["landscape"] -= 0.30
         scores["architecture"] -= 0.35
 
-    # 7) 微距：极高边缘密度 + 无天空 + 无肤色
-    if f.edge_density > 0.10 and f.sky_ratio < 0.03 and f.skin_ratio < 0.04:
+    # 7) 微距：极高边缘密度 + 无天空 + 无肤色 + 非满屏绿植
+    if (f.edge_density > 0.10 and f.sky_ratio < 0.03 and f.skin_ratio < 0.04
+            and not green_scene):
         scores["macro"] += 0.95
         scores["architecture"] -= 0.50
         scores["street"] -= 0.45
+
+    # 7b) 满屏绿植（树林/草丛/湖泊岸边）：明确判为风景，压掉微距/建筑/街拍。
+    if green_landscape and f.green_ratio > 0.5:
+        scores["landscape"] += 0.95
+        scores["macro"] -= 0.90
+        scores["architecture"] -= 0.70
+        scores["street"] -= 0.35
 
     # 8) 特写主体（边缘密度极低 + 有人脸）：强化人像判定
     if smooth_subject and skin_high:
@@ -638,6 +666,19 @@ def classify_image(img: Image.Image, prefer_clip: bool = True) -> Classification
     if heur_cat == "flower" and clip_cat in ("macro", "landscape", "architecture", "portrait", "cos"):
         return ClassificationResult(
             categories=[(heur_cat, max(heur_conf, 0.60))] + heuristic.categories[1:],
+            backend="clip+heuristic", face_count=heuristic.face_count,
+        )
+
+    # 真实人脸硬门控：YuNet 检出人脸时，绝不允许 CLIP 把照片判成建筑/微距/夜景。
+    # （泼水、运动等场景 CLIP 常被水花/背景误导成 street/architecture。）
+    if heuristic.face_count > 0 and clip_cat in (
+        "architecture", "macro", "night", "landscape", "street", "vehicle"
+    ):
+        fallback = "portrait" if "portrait" in [c for c, _ in heuristic.categories] else heur_cat
+        if fallback in ("architecture", "macro", "night"):
+            fallback = "portrait"
+        return ClassificationResult(
+            categories=[(fallback, max(heur_conf, 0.55))] + clip_res.categories[1:],
             backend="clip+heuristic", face_count=heuristic.face_count,
         )
 

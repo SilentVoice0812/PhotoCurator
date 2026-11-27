@@ -111,3 +111,65 @@ def load_config(**overrides: object) -> AppConfig:
         if v is not None and hasattr(cfg, k):
             setattr(cfg, k, v)
     return cfg
+
+
+# ---------------------------------------------------------------------------
+# 本机设置持久化
+# ---------------------------------------------------------------------------
+# 说明：默认「API Key 不落盘」。只有用户在设置弹窗里主动勾选「记住 API Key」
+# 时，才把 Key 连同界面配置写入 ~/.photocurator/settings.json（本机文件，
+# 权限 0600）。这是为了让桌面版重启后 AI 点评按钮仍可点击——否则每次启动
+# 都要重新填 Key，按钮一直是灰的。环境变量始终优先于该文件。
+import json as _json
+
+_SETTINGS_FILE = "settings.json"
+_PERSIST_KEYS = (
+    "source_dir", "target_dir", "copy_mode", "use_models", "use_llm",
+    "llm_base_url", "llm_model", "llm_top_n", "llm_api_key",
+)
+
+
+def settings_path(home: Path | None = None) -> Path:
+    base = Path(home) if home else _env_path(ENV_WORKDIR, Path.home() / ".photocurator")
+    return base / _SETTINGS_FILE
+
+
+def load_settings(home: Path | None = None) -> dict[str, object]:
+    """读取本机设置文件；不存在或损坏时返回空字典。"""
+    p = settings_path(home)
+    if not p.exists():
+        return {}
+    try:
+        data = _json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(values: dict[str, object], home: Path | None = None) -> Path:
+    """写入本机设置（仅保存白名单字段）。文件权限 0600。"""
+    import os as _os
+    import stat as _stat
+
+    p = settings_path(home)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload = {k: v for k, v in values.items() if k in _PERSIST_KEYS}
+    p.write_text(_json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        p.chmod(_stat.S_IRUSR | _stat.S_IWUSR)
+    except OSError:  # Windows 上 chmod 可能无效，忽略
+        pass
+    return p
+
+
+def apply_settings(cfg: AppConfig, home: Path | None = None) -> AppConfig:
+    """把本机设置覆盖到配置对象（环境变量里已有的 Key 优先）。"""
+    for k, v in load_settings(home).items():
+        if k not in _PERSIST_KEYS or v is None:
+            continue
+        if k == "llm_api_key" and cfg.llm_api_key:
+            continue  # 环境变量优先
+        if k in ("source_dir", "target_dir") and v:
+            v = Path(str(v))
+        setattr(cfg, k, v)
+    return cfg
