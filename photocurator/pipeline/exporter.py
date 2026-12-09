@@ -396,17 +396,15 @@ def _loads_list(v: str | None) -> list:
 
 
 # ---------------------------------------------------------------------------
-# 回收站（Windows）
+# 回收站（Windows / macOS）
 # ---------------------------------------------------------------------------
 def move_to_recycle_bin(path: Path) -> bool:
-    """把文件移入 Windows 回收站（可还原）。
+    """把文件移入系统回收站（可还原）。
 
-    主路径直接调用 Windows Shell API ``SHFileOperationW``（FO_DELETE +
+    Windows 主路径直接调用 Shell API ``SHFileOperationW``（FO_DELETE +
     FOF_ALLOWUNDO），**不启动任何子进程**：既不会弹出 PowerShell 黑窗口，
-    也比逐张启动 PowerShell 快一个数量级。
+    也比逐张启动 PowerShell 快一个数量级。macOS 直接移入 ``~/.Trash``。
 
-    仅当 Shell API 不可用（非 Windows / 调用异常）时回退到 PowerShell，
-    且回退路径带 ``CREATE_NO_WINDOW`` 隐藏窗口；再失败才移动到回收站目录。
     失败返回 False，调用方应保留原文件不动。
     """
     path = Path(path)
@@ -482,12 +480,24 @@ def _powershell_recycle(path: Path) -> bool:
 def _fallback_recycle(path: Path) -> bool:
     """兜底：移动到用户回收站目录（仍可手动还原）。"""
     try:
-        drive = os.environ.get("SystemDrive", "C:")
-        trash = Path(drive) / "$Recycle.Bin" / "SID" / "S-1-5-21-0-0-0-1001"
-        if not trash.exists():
-            trash = Path.home() / ".photocurator" / "trash"
+        if sys.platform == "darwin":
+            trash = Path.home() / ".Trash"
+        elif os.name == "nt":
+            drive = os.environ.get("SystemDrive", "C:")
+            trash = Path(drive) / "$Recycle.Bin" / "SID" / "S-1-5-21-0-0-0-1001"
+            if not trash.exists():
+                trash = Path.home() / ".photocurator" / "trash"
+        else:
+            trash = Path.home() / ".local" / "share" / "Trash" / "files"
         trash.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(path), str(trash / path.name))
+        target = trash / path.name
+        if target.exists():
+            stem, suffix = path.stem, path.suffix
+            i = 1
+            while (trash / f"{stem}_{i}{suffix}").exists():
+                i += 1
+            target = trash / f"{stem}_{i}{suffix}"
+        shutil.move(str(path), str(target))
         return True
     except (OSError, shutil.Error):
         return False

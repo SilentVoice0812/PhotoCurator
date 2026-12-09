@@ -1,4 +1,4 @@
-"""Windows 桌面壳：pywebview(WebView2) 窗口 + 本地 FastAPI 服务。
+"""桌面壳：pywebview（Windows WebView2 / macOS WKWebView）+ 本地 FastAPI 服务。
 
 **为什么选 pywebview 而不是 Electron**：
 - Windows 10/21H2+ 自带 WebView2 运行时，无需用户额外安装（Electron 要打包 ~150 MB）；

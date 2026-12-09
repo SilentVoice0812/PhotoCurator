@@ -146,7 +146,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 
 def cmd_desktop(args: argparse.Namespace) -> int:
-    """启动 Windows 桌面窗口（pywebview + 本地 FastAPI）。"""
+    """启动 桌面窗口（pywebview + 本地 FastAPI）。"""
     from .desktop import run
 
     return run(port=args.port, debug=args.verbose)
@@ -166,7 +166,7 @@ def cmd_llm_check(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="photocurator",
-        description="Windows 桌面端照片评分 / 分类 / 点评 / 筛选导出工具",
+        description="桌面端照片评分 / 分类 / 点评 / 筛选导出工具",
     )
     p.add_argument("--version", action="store_true", help="显示版本")
     p.add_argument("-v", "--verbose", action="store_true", help="输出调试日志")
@@ -207,7 +207,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--port", type=int, default=8760)
     s.set_defaults(func=cmd_serve)
 
-    s = sub.add_parser("desktop", help="启动 Windows 桌面窗口")
+    s = sub.add_parser("desktop", help="启动 桌面窗口")
     s.add_argument("--port", type=int, default=8760)
     s.set_defaults(func=cmd_desktop)
 

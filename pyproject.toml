@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "photocurator"
 version = "0.1.0"
-description = "Windows 桌面端照片评分 / 分类 / 点评 / 筛选导出工具"
+description = "桌面端照片评分 / 分类 / 点评 / 筛选导出工具（Windows / macOS）"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
 license = { text = "MIT" }

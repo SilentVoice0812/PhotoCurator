@@ -1,0 +1,96 @@
+name: Build macOS App
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            arch: x86_64
+            label: Intel
+          - runner: macos-15
+            arch: arm64
+            label: AppleSilicon
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+          python -m pip install pyinstaller pywebview rawpy pillow-heif
+
+      - name: Build frontend
+        run: |
+          cd web
+          npm ci
+          npm run build
+
+      - name: Generate macOS icon
+        run: |
+          python - <<'PY'
+          from PIL import Image
+          img = Image.open('assets/app_icon_source.png').convert('RGBA')
+          img.save('assets/app_icon.icns', format='ICNS')
+          print('icns generated')
+          PY
+
+      - name: PyInstaller build
+        run: |
+          pyinstaller photocurator.spec --noconfirm --clean \
+            --distpath dist_mac --workpath build_mac
+          test -d dist_mac/PhotoCurator.app
+
+      - name: Package app
+        run: |
+          ARCH="${{ matrix.arch }}"
+          APP="dist_mac/PhotoCurator.app"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "PhotoCurator_macOS_${ARCH}.zip"
+          hdiutil create -volname PhotoCurator -srcfolder "$APP" -ov -format UDZO "PhotoCurator_macOS_${ARCH}.dmg"
+          shasum -a 256 "PhotoCurator_macOS_${ARCH}.zip" > "PhotoCurator_macOS_${ARCH}.zip.sha256"
+          shasum -a 256 "PhotoCurator_macOS_${ARCH}.dmg" > "PhotoCurator_macOS_${ARCH}.dmg.sha256"
+          ls -lh PhotoCurator_macOS_${ARCH}.*
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhotoCurator-macOS-${{ matrix.arch }}
+          path: |
+            PhotoCurator_macOS_${{ matrix.arch }}.zip
+            PhotoCurator_macOS_${{ matrix.arch }}.dmg
+            PhotoCurator_macOS_${{ matrix.arch }}.zip.sha256
+            PhotoCurator_macOS_${{ matrix.arch }}.dmg.sha256
+
+      - name: Upload to Release v0.1.8
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload v0.1.8 \
+            "PhotoCurator_macOS_${{ matrix.arch }}.zip" \
+            "PhotoCurator_macOS_${{ matrix.arch }}.zip.sha256" \
+            "PhotoCurator_macOS_${{ matrix.arch }}.dmg" \
+            "PhotoCurator_macOS_${{ matrix.arch }}.dmg.sha256" \
+            --clobber
