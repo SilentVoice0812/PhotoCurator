@@ -28,6 +28,29 @@ flowchart TD
 
 ## 快速开始
 
+### 下载预编译版（推荐，无需部署环境）
+
+不想装 Python / Node 的普通用户直接用 Windows 桌面版：
+
+1. 打开 [GitHub Releases 最新版](https://github.com/SilentVoice0812/PhotoCurator/releases/latest)，
+   下载 `PhotoCurator_v0.1.8_Windows_x64.zip`（v0.1.8 可直接下载：
+   [安装包](https://github.com/SilentVoice0812/PhotoCurator/releases/download/v0.1.8/PhotoCurator_v0.1.8_Windows_x64.zip)）。
+2. **先把整个 zip 解压**，再进入解压出的 `PhotoCurator` 文件夹，双击 `PhotoCurator.exe`。
+3. 不要单独把 `PhotoCurator.exe` 拷走用：同目录的 `_internal/` 里有程序运行时和前端页面，缺了打不开。
+4. 数据存在 `~/.photocurator/`，与 exe 位置无关；卸载时直接删解压目录即可，照片和评分不会丢。
+
+说明：
+
+- 支持 Windows 10/11 x64；依赖 WebView2（Win11 / 装了 Edge 的 Win10 通常已自带）。
+  若首次启动提示缺少 WebView2，安装 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) 后重试。
+- 默认**完全离线可用**：本地评分、分类、去重、导出不需要联网，也不需要 API Key。
+- AI 点评与 pyiqa 学术画质模型是**可选增强**：在设置里填 MiniMax 兼容的 `base_url` / `api_key` / `model` 才启用 AI；
+  pyiqa（MUSIQ / CLIP-IQA+）可在设置里一键下载，失败会自动降级为本地算法分，不影响主流程。
+- 校验完整性（可选）：`certutil -hashfile PhotoCurator_v0.1.8_Windows_x64.zip SHA256`，
+  结果与 Release 页的 `.sha256` 文件一致即可。
+
+需要改代码或跑 CLI 时再按下面的源码方式准备环境。
+
 ### 环境准备
 
 ```bash
@@ -406,9 +429,12 @@ pyinstaller photocurator.spec --noconfirm --clean
 
 ```bash
 pyinstaller photocurator.spec --noconfirm --clean \
-  --distpath dist_v18 --workpath build_v18
-# 产物：dist_v18/PhotoCurator/PhotoCurator.exe
+  --distpath dist_v19 --workpath build_v19
+# 产物：dist_v19/PhotoCurator/PhotoCurator.exe
 ```
+
+GitHub Releases 的 `v0.1.8` 预编译包就是由 `dist_v19/PhotoCurator/` 压缩生成的，
+前端 `web/dist` 在打包前已构建，包内页面哈希与源码构建产物一致。
 
 - onedir 布局，`PhotoCurator.exe` 约 13 MB、整个目录约 210 MB（主要是 OpenCV/NumPy 运行时），无需安装 Python。
 - 排除了 `torch` / `open_clip` / `pyiqa` / `onnxruntime` / `rembg`（约 2 GB）——它们是可选模型层，
