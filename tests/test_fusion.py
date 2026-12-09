@@ -6,9 +6,11 @@ import numpy as np
 import pytest
 
 from photocurator.scoring.fusion import (
+    AbsoluteNormalizer,
     BatchNormalizer,
     DimensionInput,
     fuse,
+    make_normalizer,
     normalize_metric,
     percentile_rank,
     spearman,
@@ -58,6 +60,27 @@ def test_batch_normalizer_maps_to_relative_position() -> None:
     assert out["m"] > 0.9
     out2 = norm.transform({"m": 0.1})
     assert out2["m"] < 0.1
+
+
+def test_absolute_normalizer_is_batch_independent() -> None:
+    """绝对分：同一张照片的分数不随批次成员变化。"""
+    norm = AbsoluteNormalizer().fit({"m": [0.1, 0.2, 0.3]})
+    base = norm.percentile_of("m", 0.3)
+    # 换一批完全不同的照片，同一归一分结果不变
+    norm2 = AbsoluteNormalizer().fit({"m": [0.9, 0.95]})
+    assert norm2.percentile_of("m", 0.3) == pytest.approx(base)
+    assert base == pytest.approx(0.3)
+    # 对照：批内分位会因批次多了一张高分照片而重排
+    batch_a = BatchNormalizer().fit({"m": [0.1, 0.2, 0.3]})
+    batch_b = BatchNormalizer().fit({"m": [0.1, 0.2, 0.3, 0.9]})
+    assert batch_a.percentile_of("m", 0.3) != batch_b.percentile_of("m", 0.3)
+
+
+def test_make_normalizer_mode_and_fallback() -> None:
+    """工厂按模式构造，非法配置安全回落到绝对分。"""
+    assert isinstance(make_normalizer("absolute"), AbsoluteNormalizer)
+    assert isinstance(make_normalizer("percentile"), BatchNormalizer)
+    assert isinstance(make_normalizer("typo"), AbsoluteNormalizer)
 
 
 def test_all_templates_weights_sum_to_one() -> None:
@@ -126,6 +149,34 @@ def test_fuse_generates_reasons() -> None:
     out = fuse(dims, [[("portrait", 1.0)]])[0]
     assert out.reasons
     assert any("合焦" in r or "曝光" in r for r in out.reasons)
+
+
+def test_reasons_describe_percentile_without_guessing_cause() -> None:
+    """批内分位模式：说明相对位置，不把分位误标成强度分、不臆测成因。"""
+    dims = [DimensionInput(
+        technical=0.1, perceptual=0.5, composition=0.5, aesthetic=0.5,
+        sub_scores={"sharpness": 0.05, "noise": 0.12, "exposure": 0.9,
+                    "white_balance": 0.8, "level": 0.7},
+    )]
+    out = fuse(dims, [[("portrait", 1.0)]], score_mode="percentile")[0]
+    text = " ".join(out.reasons)
+    assert "本批次后" in text, f"应说明是批内相对位置：{text}"
+    assert "/100" not in text, f"不得把分位误标成强度分：{text}"
+    assert "高 ISO" not in text and "暗光" not in text and "脱焦" not in text, text
+
+
+def test_reasons_describe_absolute_score_without_guessing_cause() -> None:
+    """绝对分模式：说明绝对分偏低，同样不臆测成因。"""
+    dims = [DimensionInput(
+        technical=0.1, perceptual=0.5, composition=0.5, aesthetic=0.5,
+        sub_scores={"sharpness": 0.05, "noise": 0.12, "exposure": 0.9,
+                    "white_balance": 0.8, "level": 0.7},
+    )]
+    out = fuse(dims, [[("portrait", 1.0)]], score_mode="absolute")[0]
+    text = " ".join(out.reasons)
+    assert "绝对分偏低" in text, f"应说明是绝对分：{text}"
+    assert "本批次" not in text, f"绝对分不应再提批次：{text}"
+    assert "高 ISO" not in text and "暗光" not in text and "脱焦" not in text, text
 
 
 def test_spearman_correlation() -> None:

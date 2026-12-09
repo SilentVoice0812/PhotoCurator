@@ -46,7 +46,7 @@ def test_run_llm_with_photo_ids_only_reviews_those(tmp_path: Path, monkeypatch) 
         def __init__(self, provider, database):
             pass
 
-        def review_many(self, items, detail="low", progress=None):
+        def review_many(self, items, detail="low", progress=None, should_stop=None):
             reviewed.extend(pid for pid, _, _ in items)
             return []
 

@@ -26,7 +26,8 @@ def test_exif_reads_rational_values(tmp_path: Path) -> None:
     img.save(path, "JPEG", exif=exif)
 
     info = extract_exif(path)
-    assert info.get("camera") == "TEST CAM-1"
+    # 相机字段只显示型号，不再拼接厂商（未知品牌时即 Model 原值）
+    assert info.get("camera") == "CAM-1"
     assert info.get("taken_at") == "2026:11:26 12:34:56"
     assert info.get("iso") == 200
     assert info.get("aperture") == 5.6

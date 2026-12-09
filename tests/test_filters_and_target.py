@@ -145,3 +145,67 @@ def test_export_respects_date_and_format(tmp_path: Path) -> None:
         }).json()
         assert plan["count"] == 1, f"实际导出 {plan['count']} 张：{plan['items']}"
         assert plan["items"][0]["rel_path"] == "keep.jpg"
+
+
+def test_star_range_filter_list_and_export(tmp_path: Path) -> None:
+    """星级筛选等价于分数区间（如 3★=41~60），列表与导出必须一致。
+
+    星级是分数的派生值，后端只需要支持 min_score/max_score 组合，
+    覆写分数/星级都通过 assessments.total 体现，无需额外星级字段。
+    """
+    root = tmp_path / "stars"
+    root.mkdir()
+    db = Database(AppConfig(home=tmp_path / "home").db_path)
+    _seed(db, root, "s1.jpg", 10.0)   # 1★
+    _seed(db, root, "s3a.jpg", 41.0)  # 3★ 下边界
+    _seed(db, root, "s3b.jpg", 60.0)  # 3★ 上边界
+    _seed(db, root, "s5.jpg", 95.0)   # 5★
+
+    with _app(tmp_path, root) as client:
+        # 列表：3★ 区间 41~60，只有两张
+        listed = client.get(
+            "/api/photos?scope=source&min_score=41&max_score=60"
+        ).json()
+        assert listed["total"] == 2, f"列表命中 {listed['total']} 张"
+        names = {i["rel_path"] for i in listed["items"]}
+        assert names == {"s3a.jpg", "s3b.jpg"}, names
+
+        # 导出：同一区间，清单与列表所见一致
+        plan = client.post("/api/export/plan", json={
+            "min_score": 41, "max_score": 60, "mode": "copy",
+            "target_dir": str(tmp_path / "out"), "scope": "source",
+        }).json()
+        assert plan["count"] == 2, f"导出命中 {plan['count']} 张"
+        assert {i["rel_path"] for i in plan["items"]} == {"s3a.jpg", "s3b.jpg"}
+
+
+def test_star_range_filter_list_and_export(tmp_path: Path) -> None:
+    """星级筛选等价于分数区间（如 3★=41~60），列表与导出必须一致。
+
+    星级是分数的派生值，后端只需要支持 min_score/max_score 组合，
+    覆写分数/星级都通过 assessments.total 体现，无需额外星级字段。
+    """
+    root = tmp_path / "stars"
+    root.mkdir()
+    db = Database(AppConfig(home=tmp_path / "home").db_path)
+    _seed(db, root, "s1.jpg", 10.0)   # 1★
+    _seed(db, root, "s3a.jpg", 41.0)  # 3★ 下边界
+    _seed(db, root, "s3b.jpg", 60.0)  # 3★ 上边界
+    _seed(db, root, "s5.jpg", 95.0)   # 5★
+
+    with _app(tmp_path, root) as client:
+        # 列表：3★ 区间 41~60，只有两张
+        listed = client.get(
+            "/api/photos?scope=source&min_score=41&max_score=60"
+        ).json()
+        assert listed["total"] == 2, f"列表命中 {listed['total']} 张"
+        names = {i["rel_path"] for i in listed["items"]}
+        assert names == {"s3a.jpg", "s3b.jpg"}, names
+
+        # 导出：同一区间，清单与列表所见一致
+        plan = client.post("/api/export/plan", json={
+            "min_score": 41, "max_score": 60, "mode": "copy",
+            "target_dir": str(tmp_path / "out"), "scope": "source",
+        }).json()
+        assert plan["count"] == 2, f"导出命中 {plan['count']} 张"
+        assert {i["rel_path"] for i in plan["items"]} == {"s3a.jpg", "s3b.jpg"}

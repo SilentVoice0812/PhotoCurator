@@ -9,6 +9,7 @@ from .provider import (
     LLMUsage,
     OpenAICompatProvider,
     ProviderError,
+    TruncatedResponse,
     encode_image_b64,
     extract_json,
     strip_thinking,
@@ -18,5 +19,5 @@ __all__ = [
     "CostTracker", "ReviewOutcome", "ReviewService", "PreparedImage", "encode_prepared",
     "prepare_path", "PROMPT_VERSION", "REVIEW_PROMPT", "REVIEW_SCHEMA", "build_prompt",
     "validate_review", "PROVIDER_PRESETS", "LLMResponse", "LLMUsage", "OpenAICompatProvider",
-    "ProviderError", "encode_image_b64", "extract_json", "strip_thinking",
+    "ProviderError", "TruncatedResponse", "encode_image_b64", "extract_json", "strip_thinking",
 ]

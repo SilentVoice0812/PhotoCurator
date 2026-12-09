@@ -46,6 +46,8 @@ class ExportItem:
     review: dict[str, Any] | None = None
     #: "photo"=照片本身；"raw"=按文件名匹配到的 RAW 底片（不写 XMP）
     kind: str = "photo"
+    #: 导出后的目标相对路径（平铺时就是文件名，保留层级时是相对路径）
+    dst_rel: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -53,6 +55,7 @@ class ExportItem:
             "src": str(self.src),
             "dst": str(self.dst),
             "rel_path": self.rel_path,
+            "dst_rel": self.dst_rel or self.rel_path,
             "total": round(self.total, 2),
             "category": self.category,
             "dims": {k: round(v, 2) for k, v in self.dims.items()},
@@ -73,6 +76,8 @@ class ExportPlan:
     total_size: int = 0
     #: 按文件名匹配到的 RAW 底片（独立导出，不写 XMP，不参与照片计数）
     raw_items: list[ExportItem] = field(default_factory=list)
+    #: 底片单独的目标目录；None 时使用 target_dir/RAW 子目录
+    raw_target_dir: Path | None = None
     #: 未找到匹配底片的照片文件名
     raw_missing: list[str] = field(default_factory=list)
 
@@ -94,6 +99,7 @@ class ExportPlan:
             "total_size_mb": round(self.total_size / 1024 / 1024, 2),
             "items": [i.as_dict() for i in self.items],
             "raw_count": self.raw_count,
+            "raw_target_dir": str(self.raw_target_dir) if self.raw_target_dir else None,
             "raw_missing": self.raw_missing[:50],
             "raw_items": [i.as_dict() for i in self.raw_items[:100]],
         }
@@ -115,33 +121,27 @@ def unique_dst(dst: Path) -> Path:
     raise ExportError(f"无法为 {dst} 找到可用的文件名")
 
 
-def build_plan(
+def select_photo_rows(
     db,
-    source: Path,
-    target_dir: Path,
+    source: Path | None,
     selected_ids: list[int] | None = None,
-    mode: str = "copy",
     min_score: float | None = None,
+    max_score: float | None = None,
     keep_only_best_in_group: bool = True,
     scope: str = "source",
+    category: str | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
     formats: str | None = None,
-    raw_source_dir: str | None = None,
-) -> ExportPlan:
-    """构建导出计划（不改动任何文件）。
+    search: str | None = None,
+    score_status: str | None = None,
+) -> list[Any]:
+    """按筛选条件选取照片行（导出与物理删除共用，保证两者所见即所得）。
 
-    ``scope``：
-    - ``source``  ：仅当前源目录（默认，导出的就是刚扫描的那批）；
-    - ``history`` ：全库已评分照片（跨目录，与「历史评分」视图一致）；
-    - ``favorite``：全库收藏照片。
-
-    跨目录时文件名可能重复，因此目标路径加上「上级目录名」前缀避免互相覆盖。
+    条件语义与 ``/api/photos`` 列表接口一致：scope/category/分数区间/日期/格式/文件名搜索，
+    外加人工覆写优先（decision=exclude 排除）与连拍组去重。
     """
     source = Path(source).resolve() if source is not None else None
-    target_dir = Path(target_dir).resolve()
-    plan = ExportPlan(target_dir=target_dir, mode=mode)
-
     if scope == "history":
         where = ["a.total IS NOT NULL"]
     elif scope == "favorite":
@@ -151,10 +151,18 @@ def build_plan(
     params: list[Any] = [] if scope in ("history", "favorite") else [str(source)]
     if selected_ids is not None:
         if not selected_ids:
-            return plan
+            return []
         where.append(f"p.id IN ({','.join('?' * len(selected_ids))})")
         params.extend(int(i) for i in selected_ids)
-    # 拍摄日期区间 + 图片格式筛选（与列表接口保持同一套语义）
+    # 评分状态：未评分 / 已本地评分 / 已 AI 评分（与 /api/photos 列表一致）
+    from ..storage.db import score_status_sql
+    status_sql, status_params = score_status_sql(score_status)
+    if status_sql:
+        where.append(status_sql)
+        params.extend(status_params)
+    if category:
+        where.append("a.category = ?")
+        params.append(category)
     if date_from:
         where.append("REPLACE(SUBSTR(p.taken_at,1,10), ':', '-') >= ?")
         params.append(date_from[:10])
@@ -167,6 +175,11 @@ def build_plan(
         if flist:
             where.append(f"LOWER(p.format) IN ({','.join('?' for _ in flist)})")
             params.extend(flist)
+    if search and search.strip():
+        # 按文件名/相对路径模糊查询，大小写不敏感；转义 LIKE 通配符避免误匹配
+        pat = search.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        where.append("LOWER(p.rel_path) LIKE LOWER(?) ESCAPE '\\'")
+        params.append(f"%{pat}%")
 
     rows = db.query(
         f"""
@@ -181,33 +194,93 @@ def build_plan(
         params,
     )
 
+    picked: list[Any] = []
     for r in rows:
-        # 人工覆写优先
         decision = r["decision"]
         if decision == "exclude":
             continue
-        # 连拍组过滤：**只过滤明确标记为「组内非最优」的照片**（is_group_best = 0）。
-        # is_group_best = NULL 表示该照片不属于任何相似组，必须保留。
+        # is_group_best=NULL 表示未分组，必须保留；只跳过明确为 0 的组内非最优
         if keep_only_best_in_group and r["is_group_best"] is not None and not r["is_group_best"]:
-            # 组内非最优：若人工标记为 keep 则保留，否则跳过
             if decision != "keep":
                 continue
         if min_score is not None and (r["total"] is None or float(r["total"]) < min_score):
             continue
+        if max_score is not None and (r["total"] is None or float(r["total"]) > max_score):
+            continue
+        picked.append(r)
+    return picked
 
+
+def build_plan(
+    db,
+    source: Path,
+    target_dir: Path,
+    selected_ids: list[int] | None = None,
+    mode: str = "copy",
+    min_score: float | None = None,
+    max_score: float | None = None,
+    keep_only_best_in_group: bool = True,
+    scope: str = "source",
+    category: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    formats: str | None = None,
+    search: str | None = None,
+    score_status: str | None = None,
+    raw_source_dir: str | None = None,
+    raw_target_dir: str | None = None,
+    preserve_structure: bool = False,
+) -> ExportPlan:
+    """构建导出计划（不改动任何文件）。
+
+    ``scope``：
+    - ``source``  ：仅当前源目录（默认，导出的就是刚扫描的那批）；
+    - ``history`` ：全库已评分照片（跨目录，与「历史评分」视图一致）；
+    - ``favorite``：全库收藏照片。
+
+    目标路径默认**平铺**：所有照片直接落在用户选择的目标目录里，源目录下的
+    子目录（如 ``P0/``）不会在目标目录里再造一层；同名文件自动加 ``_1`` 后缀，
+    **绝不覆盖**。需要保留源目录层级时传 ``preserve_structure=True``。
+
+    跨目录导出（``scope`` 为 history/favorite，来源目录不止一个）默认同样平铺，
+    不同来源的同名文件靠 ``_1`` 后缀区分；勾选「保留源目录层级」后则加上
+    「上级目录名」前缀，保持来源可辨识。
+
+    ``raw_target_dir`` 给底片单独的目标目录；未指定时使用照片目标目录下的
+    ``RAW`` 子目录，保证照片与底片不会混在一起。
+    """
+    target_dir = Path(target_dir).resolve()
+    raw_target = Path(raw_target_dir).expanduser().resolve() if raw_target_dir else None
+    plan = ExportPlan(target_dir=target_dir, mode=mode, raw_target_dir=raw_target)
+
+    rows = select_photo_rows(
+        db, source, selected_ids=selected_ids, min_score=min_score, max_score=max_score,
+        keep_only_best_in_group=keep_only_best_in_group, scope=scope, category=category,
+        date_from=date_from, date_to=date_to, formats=formats, search=search,
+        score_status=score_status,
+    )
+
+    cross_dir = scope in ("history", "favorite")
+
+    for r in rows:
         src = Path(r["path"])
         if not src.exists():
             continue
         rel = str(r["rel_path"])
-        # 跨目录导出时同名文件会互相覆盖：用「上级目录名/文件名」区分。
-        if scope in ("history", "favorite"):
-            root = str(r["source_root"] or "")
-            parent = Path(root).name or "unknown"
-            rel = f"{parent}/{rel}"
-        dst = target_dir / rel
+        if preserve_structure:
+            # 保留源目录层级；跨目录时额外加「上级目录名」前缀区分不同来源
+            if cross_dir:
+                root = str(r["source_root"] or "")
+                parent = Path(root).name or "unknown"
+                rel = f"{parent}/{rel}"
+            dst_rel = rel
+        else:
+            # 平铺：只取文件名，源目录的子目录层级不带到目标目录
+            dst_rel = Path(rel).name
+        dst = target_dir / dst_rel
         if dst.exists():
             dst = unique_dst(dst)
-            plan.conflicts.append(f"{rel} 已存在，将重命名为 {dst.name}")
+            plan.conflicts.append(f"{dst_rel} 已存在，将重命名为 {dst.name}")
 
         review = None
         llm_row = db.query_one(
@@ -225,6 +298,7 @@ def build_plan(
             src=src,
             dst=dst,
             rel_path=rel,
+            dst_rel=dst_rel,
             total=float(r["total"] or 0.0),
             category=r["category"],
             dims=_loads_dict(r["dims"]),
@@ -238,6 +312,10 @@ def build_plan(
     # RAW 底片匹配：按主文件名（大小写不敏感）在底片目录递归查找，
     # 一次性建索引，避免对每张照片重复遍历（底片目录可能有上万文件）。
     if raw_source_dir:
+        # 未显式指定底片目标时使用照片目标目录下的 RAW 子目录，
+        # 保证同一批导出的照片和底片分开放置。
+        if plan.raw_target_dir is None:
+            plan.raw_target_dir = (plan.target_dir / "RAW").resolve()
         _attach_raw_negs(plan, Path(raw_source_dir).expanduser())
 
     return plan
@@ -270,15 +348,18 @@ def _attach_raw_negs(plan: ExportPlan, raw_root: Path) -> None:
         if raw is None:
             plan.raw_missing.append(item.rel_path)
             continue
-        # 底片与照片同名不同扩展名，落到同一相对目录；避免覆盖已有文件
-        dst = item.dst.with_suffix(raw.suffix)
+        # 底片独立落到 raw_target_dir，路径与照片保持一致（平铺或保留层级）；
+        # 这样同一批导出里照片和底片都在，但分开放置，不会互相覆盖/混淆。
+        raw_rel = Path(item.dst_rel or item.rel_path).with_suffix(raw.suffix)
+        dst = (plan.raw_target_dir or plan.target_dir / "RAW") / raw_rel
         if dst.exists():
             dst = unique_dst(dst)
         raw_item = ExportItem(
             photo_id=item.photo_id,
             src=raw,
             dst=dst,
-            rel_path=str(Path(item.rel_path).with_suffix(raw.suffix)),
+            rel_path=str(raw_rel),
+            dst_rel=str(raw_rel),
             total=item.total,
             category=item.category,
             dims=item.dims,
@@ -320,27 +401,82 @@ def _loads_list(v: str | None) -> list:
 def move_to_recycle_bin(path: Path) -> bool:
     """把文件移入 Windows 回收站（可还原）。
 
-    优先用 PowerShell 的 Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile，
-    它在 sendToRecycleBin=True 时是**可还原**的软删除，而非永久删除。
-    失败时返回 False，调用方应保留原文件不动。
+    主路径直接调用 Windows Shell API ``SHFileOperationW``（FO_DELETE +
+    FOF_ALLOWUNDO），**不启动任何子进程**：既不会弹出 PowerShell 黑窗口，
+    也比逐张启动 PowerShell 快一个数量级。
+
+    仅当 Shell API 不可用（非 Windows / 调用异常）时回退到 PowerShell，
+    且回退路径带 ``CREATE_NO_WINDOW`` 隐藏窗口；再失败才移动到回收站目录。
+    失败返回 False，调用方应保留原文件不动。
     """
     path = Path(path)
     if not path.exists():
         return True
+
+    if os.name == "nt":
+        if _shell_recycle(path):
+            return True
+        if _powershell_recycle(path):
+            return True
+    return _fallback_recycle(path)
+
+
+def _shell_recycle(path: Path) -> bool:
+    """用 shell32.SHFileOperationW 把文件送入回收站：无子进程、无窗口。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class SHFILEOPSTRUCTW(ctypes.Structure):
+            _fields_ = [
+                ("hwnd", wintypes.HWND),
+                ("wFunc", wintypes.UINT),
+                ("pFrom", wintypes.LPCWSTR),
+                ("pTo", wintypes.LPCWSTR),
+                ("fFlags", wintypes.WORD),
+                ("fAnyOperationsAborted", wintypes.BOOL),
+                ("hNameMappings", wintypes.LPVOID),
+                ("lpszProgressTitle", wintypes.LPCWSTR),
+            ]
+
+        FO_DELETE = 3
+        FOF_SILENT = 0x0004
+        FOF_NOCONFIRMATION = 0x0010
+        FOF_ALLOWUNDO = 0x0040
+        FOF_NOERRORUI = 0x0400
+
+        op = SHFILEOPSTRUCTW()
+        op.hwnd = None
+        op.wFunc = FO_DELETE
+        # LPCWSTR 赋值时 ctypes 会自动补一个 \0，这里再加一个构成双 \0 结尾
+        op.pFrom = str(path) + "\x00"
+        op.pTo = None
+        op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+        op.fAnyOperationsAborted = False
+
+        ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+        # 以文件是否真的消失为准，比仅看返回码更可靠
+        return not path.exists()
+    except Exception:
+        return False
+
+
+def _powershell_recycle(path: Path) -> bool:
+    """PowerShell 兜底：隐藏窗口，避免闪屏。"""
     ps = (
         "Add-Type -AssemblyName Microsoft.VisualBasic; "
         f"[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile("
         f"'{path}', 'OnlyErrorDialogs', 'SendToRecycleBin')"
     )
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         proc = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-            capture_output=True, timeout=60,
+            capture_output=True, timeout=60, creationflags=creationflags,
         )
-        return proc.returncode == 0
+        return proc.returncode == 0 and not path.exists()
     except (OSError, subprocess.SubprocessError):
-        # 兜底：直接移动到回收站目录
-        return _fallback_recycle(path)
+        return False
 
 
 def _fallback_recycle(path: Path) -> bool:
@@ -545,6 +681,9 @@ def _write_json(plan: ExportPlan, target: Path) -> str:
         "mode": plan.mode,
         "count": plan.count,
         "items": [i.as_dict() for i in plan.items],
+        "raw_count": plan.raw_count,
+        "raw_target_dir": str(plan.raw_target_dir) if plan.raw_target_dir else None,
+        "raw_items": [i.as_dict() for i in plan.raw_items],
     }
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return str(path)

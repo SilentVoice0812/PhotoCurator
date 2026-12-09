@@ -228,6 +228,16 @@ def test_llm_categories_match_local_templates() -> None:
         assert category in REVIEW_PROMPT, f"Prompt 缺少类别说明：{category}"
 
 
+def test_review_prompt_has_cos_vs_portrait_guidance() -> None:
+    """Prompt 必须包含 Cos 判别特征（发色/头饰/妆容/美瞳），避免大模型把写真判成 Cos。"""
+    from photocurator.llm.prompts import REVIEW_PROMPT
+
+    for keyword in ("假发", "头饰", "妆容", "美瞳", "瞳色", "小众服装"):
+        assert keyword in REVIEW_PROMPT, f"Prompt 缺少 Cos 判别关键词：{keyword}"
+    # 必须明确「美瞳不能单独判 Cos」——现代写真也常戴美瞳
+    assert "瞳色单独不足以判 cos" in REVIEW_PROMPT
+
+
 def test_quota_exhausted_is_not_retried() -> None:
     """额度耗尽的 429 必须立即失败并透传原因，不能无意义重试。"""
 

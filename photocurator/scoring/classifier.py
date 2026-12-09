@@ -21,7 +21,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
+
+#: 在 torch 被导入**之前**限制 BLAS/OpenMP 线程数。
+#: torch 一旦导入就会按环境变量决定线程池大小，此时再设就晚了。
+#: 不限制的话，CLIP 推理会占满所有核心（实测进程 53 线程 / 1.1GB 内存），
+#: 用户端直接卡死。
+for _var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+             "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+    os.environ.setdefault(_var, str(max(1, min(4, (os.cpu_count() or 2) // 2))))
 
 from .templates import (
     CLASS_FALLBACK_PROMPT,
@@ -31,7 +39,7 @@ from .templates import (
 
 log = logging.getLogger(__name__)
 
-CLASSIFIER_VERSION = "CLIP-v4"
+CLASSIFIER_VERSION = "CLIP-v11"
 
 #: 分类器判定置信度低于此值时，标记为「待确认」，不强行归类
 LOW_CONFIDENCE = 0.35
@@ -41,6 +49,27 @@ LOW_CONFIDENCE = 0.35
 #: 用途：花瓣/肤色同色时，避免把花卉误判成人像；仅做「有没有人脸」的硬门控。
 YUNET_MODEL = "face_detection_yunet_2023mar.onnx"
 _FACE_LOCAL = threading.local()
+
+
+def _limit_torch_threads(max_threads: int = 4) -> None:
+    """限制 torch 线程数，避免推理占满所有 CPU 核心。
+
+    torch 默认按物理核心数开线程（实测加载 CLIP 后进程有 53 个线程），
+    在多核机器上会把 CPU 吃满，用户端表现为「整机卡死、鼠标都动不了」。
+    这里的推理都是单张串行的，2~4 线程足够，剩余核心留给系统。
+    """
+    try:
+        import torch
+
+        n = max(1, min(max_threads, (os.cpu_count() or 2) // 2))
+        torch.set_num_threads(n)
+        # interop 线程池只在进程启动时可设一次，重复设置会抛异常，忽略即可
+        try:
+            torch.set_num_interop_threads(min(2, n))
+        except Exception:
+            pass
+    except Exception:
+        pass
 
 
 def _yunet_path() -> Path | None:
@@ -56,9 +85,20 @@ def _yunet_path() -> Path | None:
     return None
 
 
-def _face_detector():
-    """每线程一个检测器（OpenCV DNN 对象非线程安全），缺模型时优雅降级。"""
-    det = getattr(_FACE_LOCAL, "det", None)
+#: 高置信阈值（默认）与低置信兜底阈值。
+#: 实测 DSC_1694/1696/1712 三张 Cos 人像在 0.7 下 YuNet 漏检（妆造/发饰遮挡），
+#: 0.6 即可稳定检出；0.7 首轮未命中时才用低阈值补检，避免误报花瓣/海报。
+FACE_SCORE_THRESHOLD = 0.7
+FACE_FALLBACK_THRESHOLD = 0.6
+
+
+def _face_detector(score_threshold: float = FACE_SCORE_THRESHOLD):
+    """每线程、每阈值一个检测器（OpenCV DNN 对象非线程安全），缺模型时优雅降级。"""
+    cache = getattr(_FACE_LOCAL, "detectors", None)
+    if cache is None:
+        cache = {}
+        _FACE_LOCAL.detectors = cache
+    det = cache.get(score_threshold)
     if det is not None:
         return det
     path = _yunet_path()
@@ -70,40 +110,93 @@ def _face_detector():
         if not hasattr(cv2, "FaceDetectorYN"):
             return None
         det = cv2.FaceDetectorYN.create(
-            str(path), "", (320, 320), score_threshold=0.7,
+            str(path), "", (320, 320), score_threshold=score_threshold,
             nms_threshold=0.3, top_k=100,
         )
-        _FACE_LOCAL.det = det
+        cache[score_threshold] = det
         return det
     except Exception as exc:
         log.warning("YuNet 人脸检测不可用：%s", exc)
         return None
 
 
-def count_faces(image: Image.Image | "np.ndarray") -> int:
-    """在 OpenCV 缩放到长边 640 的图上统计人脸数；无模型/异常时返回 0。
-
-    YuNet 对插值方式敏感：PIL.LANCZOS 与 cv2.INTER_LINEAR 的 1px 差异就可能
-    让人脸漏检，所以这里统一用 cv2 的缩放路径。
-    """
-    det = _face_detector()
-    if det is None:
-        return 0
+def _exif_orientation(image: Image.Image | "np.ndarray") -> int:
+    """读取 EXIF 方向标签（1~8），缺失或非图像返回 1。"""
     try:
-        import cv2
-
-        # PIL 与 OpenCV 的 JPEG 解码差异足以让 YuNet 漏检；
-        # 有文件路径时统一走 cv2.imdecode，保证与 OpenCV Zoo 的推理前处理一致。
+        if isinstance(image, Image.Image):
+            return int(image.getexif().get(274, 1) or 1)
         filename = getattr(image, "filename", None)
-        bgr = None
         if filename:
-            try:
-                bgr = cv2.imdecode(np.fromfile(str(filename), dtype=np.uint8), cv2.IMREAD_COLOR)
-            except Exception:
-                bgr = None
-        if bgr is None:
-            rgb = np.asarray(image.convert("RGB")) if isinstance(image, Image.Image) else np.asarray(image)
-            bgr = cv2.cvtColor(rgb.astype(np.uint8), cv2.COLOR_RGB2BGR)
+            with Image.open(filename) as probe:
+                return int(probe.getexif().get(274, 1) or 1)
+    except Exception:
+        pass
+    return 1
+
+
+def _oriented_rgb(image: Image.Image | "np.ndarray") -> Image.Image:
+    """返回人眼看到的正立 RGB 图（应用 EXIF 方向），不修改传入对象。"""
+    if isinstance(image, Image.Image):
+        return ImageOps.exif_transpose(image).convert("RGB")
+    return Image.fromarray(np.asarray(image)).convert("RGB")
+
+
+def _to_bgr(image: Image.Image | "np.ndarray") -> "np.ndarray":
+    """PIL/ndarray → **正立** OpenCV BGR。
+
+    Nikon 照片普遍带 EXIF 方向标签：COMIC-20261128 的 623 张里 555 张为
+    orientation=8，车展 1067 张里 838 张为 6/8；而 cv2.imdecode 与
+    PIL.Image.open 都不会自动转置。若不校正，人脸框虽然能检出，但「人脸框
+    上方」采样到的是横躺画面侧边的肩膀/背景，假发色与妆容特征全部失效——
+    这是此前 Cos 判据在真实数据上大面积失灵的根因。
+
+    有文件路径时仍优先走 cv2.imdecode（保持与 YuNet 训练前处理一致的解码
+    差异）。注意：当前 OpenCV 的 imdecode **已自动应用 EXIF 方向**，实测
+    orientation=6/8 的输出与 PIL.ImageOps.exif_transpose 像素级完全一致；
+    只有旧版未自动转正时才按尺寸差异兜底补旋转，切勿无条件再转一次。
+    """
+    import cv2
+
+    filename = getattr(image, "filename", None)
+    bgr = None
+    if filename:
+        try:
+            bgr = cv2.imdecode(np.fromfile(str(filename), dtype=np.uint8), cv2.IMREAD_COLOR)
+        except Exception:
+            bgr = None
+    if bgr is None:
+        rgb = np.asarray(_oriented_rgb(image))
+        if rgb.ndim == 2:
+            return cv2.cvtColor(rgb.astype(np.uint8), cv2.COLOR_GRAY2BGR)
+        if rgb.shape[2] == 4:
+            return cv2.cvtColor(rgb.astype(np.uint8), cv2.COLOR_RGBA2BGR)
+        return cv2.cvtColor(rgb.astype(np.uint8), cv2.COLOR_RGB2BGR)
+
+    ori = _exif_orientation(image) if isinstance(image, Image.Image) else 1
+    size = getattr(image, "size", None)
+    if size:
+        expected = (size[1], size[0]) if ori in (6, 8) else tuple(size)
+        if (bgr.shape[1], bgr.shape[0]) != expected:
+            rot = {
+                3: getattr(cv2, "ROTATE_180", None),
+                6: getattr(cv2, "ROTATE_90_CLOCKWISE", None),
+                8: getattr(cv2, "ROTATE_90_COUNTERCLOCKWISE", None),
+            }.get(ori)
+            if rot is not None:
+                return cv2.rotate(bgr, rot)
+            if ori in (2, 4, 5, 7):
+                return cv2.cvtColor(np.asarray(_oriented_rgb(image)), cv2.COLOR_RGB2BGR)
+    return bgr
+
+
+def _detect_face_boxes(bgr: "np.ndarray", score_threshold: float) -> list[tuple[float, float, float, float]]:
+    """返回归一化人脸框 ``(x, y, w, h)``（左上角 + 宽高，均为 0~1 比例）。"""
+    import cv2
+
+    det = _face_detector(score_threshold)
+    if det is None:
+        return []
+    try:
         h, w = bgr.shape[:2]
         scale = min(1.0, 640.0 / max(h, w))
         if scale < 1.0:
@@ -111,9 +204,38 @@ def count_faces(image: Image.Image | "np.ndarray") -> int:
                              interpolation=cv2.INTER_LINEAR)
         det.setInputSize((bgr.shape[1], bgr.shape[0]))
         _, faces = det.detect(bgr)
-        return 0 if faces is None else int(len(faces))
+        if faces is None:
+            return []
+        hh, ww = bgr.shape[:2]
+        return [(float(v[0]) / ww, float(v[1]) / hh,
+                 float(v[2]) / ww, float(v[3]) / hh) for v in faces]
     except Exception:
-        return 0
+        return []
+
+
+def face_boxes(image: Image.Image | "np.ndarray") -> list[tuple[float, float, float, float]]:
+    """两轮 YuNet 检测，返回归一化人脸框。
+
+    YuNet 对插值方式敏感：PIL.LANCZOS 与 cv2.INTER_LINEAR 的 1px 差异就可能
+    让人脸漏检，所以统一用 cv2 的缩放路径。
+
+    两轮检测：先用 0.7 高置信阈值，未命中再用 0.6 兜底。Cos/浓妆/发饰遮挡
+    的人脸在 0.7 下会漏检（实测 test3/COMIC-20261128 三张人像被判花草），
+    而花瓣/海报在两轮下都不会被误检出人脸。
+    """
+    try:
+        bgr = _to_bgr(image)
+        boxes = _detect_face_boxes(bgr, FACE_SCORE_THRESHOLD)
+        if not boxes:
+            boxes = _detect_face_boxes(bgr, FACE_FALLBACK_THRESHOLD)
+        return boxes
+    except Exception:
+        return []
+
+
+def count_faces(image: Image.Image | "np.ndarray") -> int:
+    """统计人脸数（``face_boxes`` 的计数包装）。"""
+    return len(face_boxes(image))
 
 
 @dataclass(slots=True)
@@ -126,6 +248,11 @@ class ClassificationResult:
     #: YuNet 检出的人脸数：0 表示「没有真实人脸」，用于压掉花瓣/肤色同色误判
     face_count: int = 0
     face_support: bool = False
+    #: 启发式累加的 Cos 证据分；0 表示「没有任何 Cos 特征」，用于阻止
+    #: CLIP 把晚礼服写真误判成 Cos（CLIP 对 costume 的语义过于宽泛）
+    cos_evidence: int = 0
+    #: 图像对比度（启发式特征缓存）：v11 CLIP 满置信放行时用于反差门控
+    contrast: float = 0.0
 
     @property
     def primary(self) -> str:
@@ -169,17 +296,43 @@ class VisualFeatures:
     #: YuNet 检出人脸，或肤色像素构成居中的单一椭圆块（合成/低清人像兜底）
     face_support: bool
     petal_ratio: float
+    #: 最大人脸框高度占整图高度的比例：小→全身/场景，大→特写
+    face_scale: float = 0.0
+    #: 发区（人脸框上方）颜色鲜艳度：假发/染色发会明显高于自然黑发
+    hair_colorfulness: float = 0.0
+    hair_brightness: float = 0.0
+    #: 人脸周围「非自然发色」像素占比（青/蓝/紫/粉/亮金），Cos 假发的强证据
+    vivid_hair_ratio: float = 0.0
+    #: v10: 紧贴额头的新月形发区高亮像素占比，抓银白/浅金假发。
+    #  vivid_hair_ratio 的发带取到 by-0.8*bh 会混入深色背景，把亮发 val 稀释；
+    #  这里只取 by-0.35*bh~by、且左右各扩 15% 的紧贴带。
+    hair_bright_ratio: float = 0.0
+    #: v10: 头部区域「中等以上饱和非自然色」占比，抓粉/浅紫/香槟金等
+    #  落在 vivid(高饱和) 与银白(低饱和) 之间空档的假发。放宽 sat>45、补齐色相空档。
+    hair_nonnatural_ratio: float = 0.0
+    #: 头顶区域（发饰/头饰）的额外结构量：发饰会在自然发区上方引入边缘与亮斑
+    accessory_score: float = 0.0
+    #: 面部区域高饱和像素占比：浓妆（眼影/口红/腮红）显著高于素颜
+    makeup_intensity: float = 0.0
 
 
 def extract_features(img: Image.Image) -> VisualFeatures:
     """提取启发式分类所需的视觉特征。"""
     import cv2
 
-    work = img.convert("RGB")
+    # 必须先按 EXIF 转正，再做颜色统计；否则发区/妆容采样全部错位。
+    # 与 face_boxes（内部走 _to_bgr）保持同一坐标系。
+    work = _oriented_rgb(img)
     work.thumbnail((640, 640), Image.Resampling.LANCZOS)
     arr = np.asarray(work, dtype=np.float32)
     gray = cv2.cvtColor(arr.astype(np.uint8), cv2.COLOR_RGB2GRAY)
     hsv = cv2.cvtColor(arr.astype(np.uint8), cv2.COLOR_RGB2HSV)
+    hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+
+    # 花瓣色占比（粉/红/橙黄高饱和像素）提前计算：肤色连通块兜底需要它
+    # 来排除「单朵粉花被当成一张脸」的误判。
+    petal_mask = (((hue >= 150) | (hue <= 25)) & (sat > 50) & (val > 100))
+    petal_ratio = float(np.count_nonzero(petal_mask) / petal_mask.size)
 
     mean_rgb = tuple(float(x) for x in arr.reshape(-1, 3).mean(axis=0))
     saturation = float(hsv[:, :, 1].mean() / 255.0)
@@ -219,34 +372,127 @@ def extract_features(img: Image.Image) -> VisualFeatures:
     dark_ratio = float(np.count_nonzero(gray <= 40) / gray.size)
     highlight_ratio = float(np.count_nonzero(gray >= 245) / gray.size)
 
-    # 真实人脸（YuNet，OpenCV Zoo）：花瓣/橙红物体与肤色同色时，
-    # YCrCb 肤色检测会误报，用人脸检测做硬门控。
-    face_count = count_faces(img)
+    # 真实人脸（YuNet，OpenCV Zoo）：一次检测同时拿到数量 + 归一化框。
+    # 框信息用于区分「人像特写」与「Cos 全身展示」，并估计发区颜色。
+    boxes = face_boxes(img)
+    face_count = len(boxes)
     face_support = face_count > 0
-    if not face_support and skin_ratio > 0.05:
-        # 低清/合成人像 YuNet 可能检不出，但肤色会形成一个居中的大椭圆连通块；
-        # 花瓣通常是多个小块或细长色带，不会同时满足这些几何条件。
-        n_comp, labels, stats, centroids = cv2.connectedComponentsWithStats(skin, 8)
-        if n_comp > 1:
-            areas = stats[1:, cv2.CC_STAT_AREA]
-            idx = int(np.argmax(areas)) + 1
-            bw = int(stats[idx, cv2.CC_STAT_WIDTH])
-            bh = int(stats[idx, cv2.CC_STAT_HEIGHT])
-            cx = float(centroids[idx, 0]) / arr.shape[1]
-            cy = float(centroids[idx, 1]) / arr.shape[0]
-            face_support = bool(
-                areas[idx - 1] > 0.006 * skin.size
-                and areas[idx - 1] > 0.60 * np.count_nonzero(skin)
-                and 0.55 < bw / max(bh, 1) < 1.70
-                and 0.20 < cx < 0.80 and 0.10 < cy < 0.70
+    face_scale = 0.0
+    hair_colorfulness = 0.0
+    hair_brightness = 0.0
+    vivid_hair_ratio = 0.0
+    hair_bright_ratio = 0.0
+    hair_nonnatural_ratio = 0.0
+    accessory_score = 0.0
+    makeup_intensity = 0.0
+    if boxes:
+        bx, by, bw, bh = max(boxes, key=lambda b: b[2] * b[3])
+        face_scale = float(bh)
+        hh, ww = hsv.shape[:2]
+        # 发区取人脸框正上方、略宽的一条带；自然黑发饱和度低，
+        # Cos 假发（粉/蓝/金/白）会明显更高或更亮。
+        x0 = max(0, int((bx - 0.15 * bw) * ww))
+        x1 = min(ww, int((bx + 1.15 * bw) * ww))
+        y0 = max(0, int((by - 0.80 * bh) * hh))
+        y1 = min(hh, max(0, int(by * hh) - 1))
+        if x1 > x0 and y1 > y0:
+            hair = hsv[y0:y1, x0:x1]
+            hair_colorfulness = float(np.mean(hair[:, :, 1]) / 255.0)
+            hair_brightness = float(np.mean(hair[:, :, 2]) / 255.0)
+        # 假发强证据：把人脸框向外扩 25% 取「头部区域」，排除肤色像素后，
+        # 统计青/蓝/紫/粉/亮金等高饱和非自然发色占比。
+        gx0 = max(0, int((bx - 0.25 * bw) * ww))
+        gx1 = min(ww, int((bx + 1.25 * bw) * ww))
+        gy0 = max(0, int((by - 0.55 * bh) * hh))
+        gy1 = min(hh, int((by + 1.05 * bh) * hh))
+        if gx1 > gx0 and gy1 > gy0:
+            head_hue = hue[gy0:gy1, gx0:gx1]
+            head_sat = sat[gy0:gy1, gx0:gx1]
+            head_val = val[gy0:gy1, gx0:gx1]
+            head_skin = skin[gy0:gy1, gx0:gx1] == 0
+            vivid = (
+                (((head_hue >= 85) & (head_hue <= 165)) | (head_hue >= 170))
+                & (head_sat > 70) & (head_val > 90)
+            )
+            vivid_hair_ratio = float(
+                np.count_nonzero(vivid & head_skin) / max(1, head_skin.size)
+            )
+            # v10a: 中等饱和非自然发色占比。原 vivid 要求 sat>70 且色相 >=170
+            # 漏掉粉发（hue 常在 165~179、sat 0.35~0.5，被判为「不够 vivid」）。
+            # 这里放宽到 sat>45、val>80，色相覆盖粉(160~179)/红粉(0~12)/
+            # 蓝青紫(85~165)/亮金(20~40 高 val)，并排除肤色。
+            # 注意：粉发/浅金发在 YCrCb 里会落进肤色椭圆（实测粉发 hue≈3 的
+            # 亮像素 82% 被判肤色），所以这里**不能再用 head_skin 排除**，
+            # 否则假发被当皮肤剔掉。改用色相+饱和+亮度约束区分背景：
+            # 高饱和的粉/蓝/紫/金才计入，浅灰背景 sat 低自然被过滤。
+            soft_vivid = (
+                (((head_hue >= 160) | (head_hue <= 12)
+                  | ((head_hue >= 85) & (head_hue <= 165))
+                  | ((head_hue >= 20) & (head_hue <= 40) & (head_val > 150))))
+                & (head_sat > 50) & (head_val > 90)
+            )
+            hair_nonnatural_ratio = float(
+                np.count_nonzero(soft_vivid) / max(1, soft_vivid.size)
             )
 
-    # 花瓣色占比：粉/红/橙黄的高饱和像素。花草规则只在无人脸时生效。
-    hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
-    petal = (
-        (((hue >= 150) | (hue <= 25)) & (sat > 50) & (val > 100))
-    )
-    petal_ratio = float(np.count_nonzero(petal) / petal.size)
+        # v10b: 紧贴额头的发区高亮占比。比 hair_brightness 更抗背景干扰——
+        # 只取 by-0.35*bh~by 的窄带，银白/浅金假发 val 普遍 >170。
+        # 同样不用肤色掩码排除（亮假发会被误剔除），靠「紧贴额头 + 高亮」
+        # 约束：自然黑发 val<170 不会触发，浅色背景因不在发带内影响有限。
+        ny0 = max(0, int((by - 0.35 * bh) * hh))
+        ny1 = min(hh, max(0, int(by * hh) - 1))
+        nx0 = max(0, int((bx - 0.15 * bw) * ww))
+        nx1 = min(ww, int((bx + 1.15 * bw) * ww))
+        if nx1 > nx0 and ny1 > ny0:
+            near_band = hsv[ny0:ny1, nx0:nx1]
+            hair_bright_ratio = float(
+                np.count_nonzero(near_band[:, :, 2] > 170) / near_band[:, :, 2].size
+            )
+
+        # 妆容强度：人脸框内高饱和像素占比。浓妆（眼影/口红/腮红）明显高于素颜。
+        fx0 = max(0, int(bx * ww)); fx1 = min(ww, int((bx + bw) * ww))
+        fy0 = max(0, int(by * hh)); fy1 = min(hh, int((by + bh) * hh))
+        if fx1 > fx0 and fy1 > fy0:
+            face_sat = sat[fy0:fy1, fx0:fx1]
+            face_val = val[fy0:fy1, fx0:fx1]
+            makeup_intensity = float(
+                np.count_nonzero((face_sat > 80) & (face_val > 90)) / face_sat.size
+            )
+
+        # 头饰/发饰：人脸框正上方一条带（自然发区之外）的非肤色结构像素占比。
+        # 发簪/发夹/帽子会明显抬高该值。
+        ax0 = max(0, int((bx - 0.12 * bw) * ww))
+        ax1 = min(ww, int((bx + 1.12 * bw) * ww))
+        ay0 = max(0, int((by - 1.10 * bh) * hh))
+        ay1 = min(hh, max(0, int((by - 0.15 * bh) * hh)))
+        if ax1 > ax0 and ay1 > ay0:
+            acc_gray = gray[ay0:ay1, ax0:ax1]
+            acc_edges = cv2.Canny(acc_gray, 60, 160)
+            acc_skin = skin[ay0:ay1, ax0:ax1] == 0
+            accessory_score = float(
+                np.count_nonzero((acc_edges > 0) & acc_skin) / max(1, acc_skin.size)
+            )
+
+    if not face_support and skin_ratio > 0.05:
+        # 低清/合成人像 YuNet 可能检不出，但肤色会形成一个居中的大椭圆连通块。
+        # 硬约束：大片绿色背景 + 花瓣色块时，该椭圆几乎一定是单朵粉花而非人脸
+        # （真实案例 DSC_9884：skin=0.119、petal=0.054、green=0.818 被判成人像）。
+        flower_like = green_ratio > 0.45 and petal_ratio > 0.03
+        if not flower_like:
+            n_comp, labels, stats, centroids = cv2.connectedComponentsWithStats(skin, 8)
+            if n_comp > 1:
+                areas = stats[1:, cv2.CC_STAT_AREA]
+                idx = int(np.argmax(areas)) + 1
+                bw = int(stats[idx, cv2.CC_STAT_WIDTH])
+                bh = int(stats[idx, cv2.CC_STAT_HEIGHT])
+                cx = float(centroids[idx, 0]) / arr.shape[1]
+                cy = float(centroids[idx, 1]) / arr.shape[0]
+                face_support = bool(
+                    areas[idx - 1] > 0.006 * skin.size
+                    and areas[idx - 1] > 0.60 * np.count_nonzero(skin)
+                    and 0.55 < bw / max(bh, 1) < 1.70
+                    and 0.20 < cx < 0.80 and 0.10 < cy < 0.70
+                )
 
     # 人脸粗判：肤色占比适中 + 中部集中 + 边缘密度低
     face_like = float(np.clip(skin_ratio * 3.0, 0.0, 1.0))
@@ -267,6 +513,14 @@ def extract_features(img: Image.Image) -> VisualFeatures:
         face_count=face_count,
         face_support=face_support,
         petal_ratio=petal_ratio,
+        face_scale=face_scale,
+        hair_colorfulness=hair_colorfulness,
+        hair_brightness=hair_brightness,
+        vivid_hair_ratio=vivid_hair_ratio,
+        hair_bright_ratio=hair_bright_ratio,
+        hair_nonnatural_ratio=hair_nonnatural_ratio,
+        accessory_score=accessory_score,
+        makeup_intensity=makeup_intensity,
     )
 
 
@@ -283,7 +537,7 @@ def heuristic_classify(img: Image.Image) -> ClassificationResult:
     # 花草：花瓣色 + 绿色背景 + 无人脸
     scores["flower"] = (
         0.02 + f.petal_ratio * 1.8 + f.green_ratio * 0.35
-        + (0.25 if f.face_count == 0 else 0.0)
+        + (0.25 if f.face_count == 0 and not f.face_support else 0.0)
     )
     # 风景：天空 + 绿色 + 高饱和 + 中低细节密度
     # 注意：树林/湖泊这类「满屏绿植」画面的边缘密度也很高（树叶），但不能
@@ -291,7 +545,8 @@ def heuristic_classify(img: Image.Image) -> ClassificationResult:
     green_scene = f.green_ratio > 0.35
     # 有人脸时不做「满屏绿植」加成——否则泼水/树下人像会因背景绿被判成风景。
     # 花瓣色块明确时（花草特写）不叠加绿植加成，否则花草会被判成风景
-    green_landscape = green_scene and f.face_count == 0 and f.petal_ratio <= 0.04
+    green_landscape = (green_scene and f.face_count == 0 and not f.face_support
+                       and f.petal_ratio <= 0.04)
     scores["landscape"] = (
         0.10 + f.sky_ratio * 1.5 + f.green_ratio * 1.2 + f.saturation * 0.6
         + (0.85 * f.green_ratio if green_landscape else 0.0)
@@ -330,7 +585,9 @@ def heuristic_classify(img: Image.Image) -> ClassificationResult:
     # 4) architecture：边缘密度极高（规则矩形网格）+ 天空占比高
     #    判据：边缘密度 > 0.10 且 肤色占比低
 
-    skin_high = skin > 0.10
+    # 妆造/柔光人像的 YCrCb 肤色占比常只有 0.08~0.10，阈值 0.10 会漏掉
+    # 这类人像，继而被绿背景/花瓣色带偏成风景或花草。
+    skin_high = skin > 0.08
     saturated = f.saturation > 0.42
     contrasty = f.contrast > 0.38
     # 边缘密度是区分「特写主体」与「场景」的关键：
@@ -338,24 +595,119 @@ def heuristic_classify(img: Image.Image) -> ClassificationResult:
     # 建筑/街拍/风景 → 边缘密度高。
     smooth_subject = f.edge_density < 0.035
 
-    # 1) 人像 / cos：有人脸（YuNet 硬检出优先，肤色阈值只是兜底）
-    has_face = skin_high or f.face_count > 0
+    # 1) 人像 / cos：有人脸（YuNet 硬检出优先，肤色阈值只是兜底）。
+    #    关键：一旦检出人脸，风景/花草的加成必须被彻底压掉 —— 户外 cos 人像
+    #    的绿背景 + 亮天空会把 landscape 推到 2.0 以上，旧的 -0.55 根本压不住。
+    has_face = skin_high or f.face_count > 0 or f.face_support
     if has_face:
-        scores["portrait"] += 0.95 if skin_high else 0.75
+        scores["portrait"] += 1.60 if skin_high else 1.20
+        scores["cos"] += 0.35
         scores["general"] -= 0.35
-        scores["landscape"] -= 0.55
-        scores["architecture"] -= 0.55
-        scores["night"] -= 0.55
-        scores["street"] -= 0.45
+        scores["landscape"] -= 2.00
+        scores["flower"] -= 0.80
+        scores["architecture"] -= 1.00
+        scores["night"] -= 0.80
+        scores["street"] -= 0.80
 
-    # 2) cos：人脸 + 高饱和 + 强反差 + 暖色调（棚拍妆造特征）
-    if f.face_support and skin_high and saturated and contrasty and f.warm_ratio > 0.25:
-        scores["cos"] += 1.30
-        scores["portrait"] -= 0.75
+    # 2) Cos 判据（v9）：在 623 张漫展 Cos + 1067 张车展人像上标定。
+    #    早期只在 17 张小样本上调阈值，真实数据上 Cos 召回 74%、人像误判 47%，
+    #    根因是 EXIF 未转正（已单独修复）+ 两点判据缺陷：
+    #      a) 假发只认高饱和蓝/紫/粉，漏掉**银白/浅灰假发**（发区极亮但饱和度低）；
+    #      b) 妆容/发色在车展展厅灯光下会伪造出高饱和，必须加场景一致性门控。
+    #    数据分布（AUC）：contrast 0.954、dark_ratio 0.936、vivid_hair 0.710。
+    #    漫展 Cos 多为明亮均匀布光（暗部中位 0.016），车展人像暗部中位 0.237。
+    cos_evidence = 0
+    # ① 非自然发色（蓝/紫/粉/金假发）
+    if f.vivid_hair_ratio >= 0.08:
+        cos_evidence += 3
+    elif f.vivid_hair_ratio >= 0.03:
+        cos_evidence += 2
+    # ①b 银白/浅灰假发：发区极亮、饱和度低，旧判据完全漏掉
+    if f.hair_brightness >= 0.78 and f.hair_colorfulness <= 0.30 and f.face_count > 0:
+        cos_evidence += 3
+    elif f.hair_brightness >= 0.70 and f.hair_colorfulness <= 0.18:
+        cos_evidence += 2
+    # ①c v10：紧贴额头的亮发带（银白/浅金/粉发），抗背景稀释。
+    #  hair_brightness 取到 by-0.8*bh 会把深色货架算进来（实测银白发 val 被拉到 0.292）；
+    #  窄带 hair_bright_ratio 只看额前一小条，浅色假发普遍 >0.55。
+    #  阈值由 440 张样本离线标定：cos p90=0.60~0.83、人像 p90=0.38，区分度好。
+    if f.hair_bright_ratio >= 0.55 and f.face_count > 0:
+        cos_evidence += 3
+    elif f.hair_bright_ratio >= 0.45 and f.face_count > 0:
+        cos_evidence += 2
+    elif (f.hair_bright_ratio >= 0.35 and f.hair_nonnatural_ratio >= 0.25
+          and f.face_count > 0):
+        # 中亮 + 中高非自然色的组合兜底：救回刘海遮挡的银白/浅色假发
+        # （bright 0.35~0.45）。单独用 nonnat 会伤车展人像（分布重叠），
+        # 但「亮 + 非自然色同时成立」在车展几乎不出现——离线验证误判仅 8.8%。
+        cos_evidence += 2
+    # 注：曾试验 hair_nonnatural_ratio 单独加分补粉发空档，但离线标定发现
+    #    它在漫展 Cos(中位0.39) 与车展人像(中位0.37) 上分布几乎相同——
+    #    车展展厅灯光同样伪造高饱和，导致人像误判 8%→29%。故仅作组合兜底。
+    # ①e v11：极高非自然色 + 中低反差。漫展暗光 Cos（黑发+戏服+彩色道具）
+    #    常见 nonnat 0.7+ 但亮发为 0；单独用会误伤红棕染发的时尚模特
+    #    （实测 6878：nonnat 0.73、contrast 0.60），故加 contrast<=0.55 门控。
+    #    离线验证：mixed_cos 61.5%→68.8%，车展/人像/老漫展零回退。
+    if (f.hair_nonnatural_ratio >= 0.60 and f.contrast <= 0.55
+            and f.face_count > 0):
+        cos_evidence += 2
+    # ①f v11：头饰 + 戏服细节。漫展 Cos 常有发饰/光环/发卡（accessory p90
+    #    0.13 vs 人像 0.07）且戏服纹理密（edge p90 0.12 vs 0.08）。
+    if (f.accessory_score >= 0.08 and f.edge_density >= 0.09
+            and f.face_count > 0):
+        cos_evidence += 1
+    # ② 妆容：仅在低反差布光下采信；高反差展厅灯光会伪造「浓妆」
+    if f.contrast <= 0.50:
+        if f.makeup_intensity >= 0.30:
+            cos_evidence += 3
+        elif f.makeup_intensity >= 0.12:
+            cos_evidence += 1
+    elif f.makeup_intensity >= 0.45 and f.dark_ratio <= 0.08:
+        cos_evidence += 1
+    # ③ 服装：鲜艳色块 + 服饰细节
+    if f.petal_ratio >= 0.18 and f.edge_density > 0.05:
+        cos_evidence += 1
+    if f.petal_ratio >= 0.50 and f.contrast <= 0.50:
+        cos_evidence += 2
+    if f.hair_colorfulness >= 0.45 and f.hair_brightness >= 0.55:
+        cos_evidence += 1
+    if f.accessory_score >= 0.07 and f.petal_ratio >= 0.35:
+        cos_evidence += 2
+    # ④ 场景证据：明亮均匀布光（漫展棚拍）本身是强线索，但**不能单独成立**——
+    #    纯色背景的普通写真同样低对比，必须同时有一点妆造证据才加成。
+    if (f.contrast <= 0.50 and f.dark_ratio <= 0.12
+            and (f.vivid_hair_ratio >= 0.01 or f.makeup_intensity >= 0.12
+                 or f.hair_brightness >= 0.70)):
+        cos_evidence += 3
+    # 高反差 + 明显暗部，或暗部本身很大（车展/夜景展厅）：要求更强证据才判 Cos。
+    # 实测车展误判样本 dark_ratio 中位 0.376，正确写真中位 0.257；
+    # 仅加这一条门槛，人像误判 85→44 而 Cos 召回只掉 0.8 个百分点。
+    cos_threshold = 5 if (
+        (f.contrast > 0.52 and f.dark_ratio > 0.06) or f.dark_ratio > 0.35
+    ) else 3
+    # v10: 极强亮发证据时降低门槛。新漫展 COMIC-20261005 是高反差货架背景
+    # （contrast 中位 0.51、dark_ratio 0.16），会顶到 5 分门槛；但额前亮发带
+    # >0.65 是普通车展人像几乎不会有的强假发信号（人像 p90 仅 0.38），
+    # 此时把门槛降回 3，扶回这类场景的浅色/银白假发而几乎不伤及人像。
+    if (f.face_count > 0 and f.hair_bright_ratio >= 0.65):
+        cos_threshold = 3
+    # v11: 强 vivid 假发（蓝/紫/粉假发占头部 30%+）同样降门槛。暗光漫展的
+    # 蓝发照片 vivid 常达 0.3+ 但证据只有 3 分、被 5 分门槛压制；人像 p90
+    # 仅 0.08，且红棕染发模特的反例（vivid 0.33）是高反差（contrast 0.60），
+    # 故同时要求 contrast<=0.55 排除。
+    if (f.face_count > 0 and f.vivid_hair_ratio >= 0.30
+            and f.contrast <= 0.55):
+        cos_threshold = 3
+    if f.face_count > 0 and cos_evidence >= cos_threshold:
+        scores["cos"] += 1.80
+        scores["portrait"] -= 1.30
         scores["general"] -= 0.30
 
-    # 3) 风景：天空 + 绿色植被
-    if f.sky_ratio > 0.08 and f.green_ratio > 0.10:
+    # 3) 风景：天空 + 绿色植被。
+    #    必须在没有任何人物证据时才加成 —— 户外 cos 人像同样有亮天空和绿背景，
+    #    旧版不加这个前提，导致 7 张人像被强行判成风景。
+    if (f.sky_ratio > 0.08 and f.green_ratio > 0.10
+            and f.face_count == 0 and not f.face_support):
         scores["landscape"] += 1.05
         scores["architecture"] -= 0.45
         scores["night"] -= 0.40
@@ -404,8 +756,11 @@ def heuristic_classify(img: Image.Image) -> ClassificationResult:
         scores["macro"] -= 0.40
 
     # 9) 花草：花瓣色块 + 绿色背景 + 无人脸。
-    #    橙红玫瑰在 YCrCb 里几乎全是「肤色」，所以必须先由 YuNet 确认没有人脸。
-    if f.face_count == 0 and f.petal_ratio > 0.04 and f.green_ratio > 0.15:
+    #    橙红玫瑰在 YCrCb 里几乎全是「肤色」，所以必须先由 YuNet 确认没有人脸；
+    #    face_support（肤色连通块构成的兜底人像证据）同样要排除，否则
+    #    橙红服装 + 绿背景的 cos 人像会被判成花草。
+    if (f.face_count == 0 and not f.face_support
+            and f.petal_ratio > 0.04 and f.green_ratio > 0.15):
         scores["flower"] += 1.05
         scores["portrait"] -= 1.20
         scores["cos"] -= 1.20
@@ -437,6 +792,7 @@ def heuristic_classify(img: Image.Image) -> ClassificationResult:
     return ClassificationResult(
         categories=top, backend="heuristic",
         face_count=f.face_count, face_support=f.face_support,
+        cos_evidence=cos_evidence, contrast=f.contrast,
     )
 
 
@@ -471,6 +827,10 @@ class ClipClassifier:
             from open_clip import tokenize
 
             os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+            # 限制 torch 线程数：默认会开满所有核心（实测加载 CLIP 后进程
+            # 有 53 个线程、1.1GB 内存），机器一卡就是这里导致的。
+            # 分类是单张串行的，2~4 线程足够，剩余核心留给系统。
+            _limit_torch_threads()
             # open_clip 的 'openai' 预训练标签用 QuickGELU，但 ViT-B-32 的
             # 配置默认是 GELU —— 官方对此会发 UserWarning。CLIP 权重本身
             # 是按 QuickGELU 训练的，不处理会有精度损失，这里显式对齐。
@@ -680,6 +1040,31 @@ def classify_image(img: Image.Image, prefer_clip: bool = True) -> Classification
         return ClassificationResult(
             categories=[(fallback, max(heur_conf, 0.55))] + clip_res.categories[1:],
             backend="clip+heuristic", face_count=heuristic.face_count,
+        )
+
+    # v11: CLIP 满置信 Cos 放行。40 张车展实测 CLIP 误判 Cos 的置信度全部
+    # <=0.901，而漫展真 Cos 绝大多数是 1.00；配合「启发式至少 2 分证据 +
+    # 中低反差」双门控，可以安全扶回黑发/暗光的漫展 Cos（纯启发式判不了）。
+    # 红棕染发模特反例（CLIP 1.00 但 contrast 0.60、证据偏高）被 contrast
+    # 门控排除。
+    if (clip_cat == "cos" and heur_cat != "cos"
+            and clip_conf >= 0.95 and heuristic.cos_evidence >= 2
+            and heuristic.contrast <= 0.55):
+        return ClassificationResult(
+            categories=[("cos", clip_conf)] + heuristic.categories[1:3],
+            backend="clip+heuristic", face_count=heuristic.face_count,
+            cos_evidence=heuristic.cos_evidence,
+        )
+
+    # Cos 硬门控：CLIP 的 "costume" 语义过宽，常把晚礼服/红裙写真判成 Cos。
+    # 启发式若找不到足够 Cos 证据（非自然发色 / 夸张妆容 / 大面积戏服），
+    # 一律采信启发式的人像结论，不让 CLIP 覆盖。阈值随判据升级到 3：
+    # 场景一致性单项就能给 3 分，不能让它单独放行 CLIP 的 Cos 结论。
+    if clip_cat == "cos" and heur_cat != "cos" and heuristic.cos_evidence < 3:
+        return ClassificationResult(
+            categories=[(heur_cat, max(heur_conf, 0.55))] + heuristic.categories[1:],
+            backend="clip+heuristic", face_count=heuristic.face_count,
+            cos_evidence=heuristic.cos_evidence,
         )
 
     # CLIP 很有把握 → 直接采信

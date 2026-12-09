@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { MouseEvent as ReactMouseEvent } from 'react'
 import {
-  api, AppConfig, ExportPlanResponse, JobState, PhotoBrief, PhotoDetail, StatusResponse,
+  api, AppConfig, DeletePlanResponse, ExportPlanResponse, JobState, LocalModelsResponse,
+  PhotoBrief, PhotoDetail, StatusResponse,
 } from './lib/api'
 import './styles.css'
 
 const STEPS = [
-  { no: '01', key: 'setup', title: '源与目标', desc: '选择路径与输出方式' },
-  { no: '02', key: 'scan', title: '扫描分类', desc: '递归扫描与题材识别' },
-  { no: '03', key: 'score', title: '本地评分', desc: '四维打分与连拍去重' },
-  { no: '04', key: 'export', title: '筛选导出', desc: '阈值筛选与安全落盘' },
+  { no: '01', key: 'setup', target: 'setup', title: '源与目标', desc: '选择路径与输出方式', danger: false },
+  { no: '02', key: 'scan', target: 'score', title: '扫描分类', desc: '递归扫描与题材识别', danger: false },
+  { no: '03', key: 'score', target: 'score', title: '本地评分', desc: '四维打分与连拍去重', danger: false },
+  { no: '04', key: 'export', target: 'export', title: '筛选导出', desc: '阈值筛选与安全落盘', danger: false },
+  { no: '05', key: 'delete', target: 'delete', title: '物理删除', desc: '不可逆 · 不进回收站', danger: true },
 ] as const
 
 type StepKey = typeof STEPS[number]['key']
@@ -24,6 +27,28 @@ const STAGE_LABELS: Record<string, string> = {
 function likeDirOf(source?: string | null): string {
   if (!source) return ''
   return `${source.replace(/[\\/]+$/, '')}\\like`
+}
+
+/** 分数 → 星级：0-20→1★，21-40→2★，41-60→3★，61-80→4★，81-100→5★。 */
+function scoreToStar(score: number | null | undefined): number {
+  if (score == null || !Number.isFinite(score)) return 0
+  return Math.min(5, Math.max(1, Math.ceil(score / 20)))
+}
+
+/** 星级 → 区间代表分数（中点）：1★=10，2★=30，3★=50，4★=70，5★=90。 */
+function starToScore(star: number): number {
+  return (Math.min(5, Math.max(1, star)) - 1) * 20 + 10
+}
+
+/** 星级区间对应筛选条件：选 N★ 等价于分数落在 ((N-1)*20, N*20]。 */
+function starRange(star: number): { min_score?: number; max_score?: number } {
+  if (star <= 0) return {}
+  return { min_score: star === 1 ? 0 : (star - 1) * 20 + 1, max_score: star * 20 }
+}
+
+/** 星级文本：实心★ + 空心☆。 */
+function starText(star: number): string {
+  return '★'.repeat(star) + '☆'.repeat(Math.max(0, 5 - star))
 }
 
 /** 可筛选的图片格式（与扫描器支持的扩展名一致）。 */
@@ -69,13 +94,22 @@ export default function App() {
   const [view, setView] = useState<'source' | 'history' | 'favorite'>('history')
   const [histStats, setHistStats] = useState<{ scored: number; favorite: number }>({ scored: 0, favorite: 0 })
   const [page, setPage] = useState(0)
+  // 分页游标镜像：供「保留已加载页」的刷新使用。不把 page 放进 refreshPhotos
+  // 依赖里，否则加载更多后 refreshPhotos 变化会触发重新拉取第一页。
+  const pageRef = useRef(0)
   const PAGE_SIZE = 60
   const [selected, setSelected] = useState<Set<number>>(new Set())
   const [activeId, setActiveId] = useState<number | null>(null)
-  const [exportMode, setExportMode] = useState<'threshold' | 'selected'>('threshold')
+  // 区间选择的锚点：记录上一次「普通点击」的照片 id，
+  // 之后 Shift+点击 / Ctrl+Shift+点击 都以它为起点选到目标照片。
+  const anchorIdRef = useRef<number | null>(null)
+  // 导出范围：filter=按列表当前筛选条件直接导出；selected=按用户逐张勾选导出
+  const [exportMode, setExportMode] = useState<'filter' | 'selected'>('filter')
   const [excluded, setExcluded] = useState<Set<number>>(new Set())
   const [filterCat, setFilterCat] = useState<string>('')
   const [minScore, setMinScore] = useState(0)
+  // 星级筛选：0=全部，1~5 对应分数区间 0-20 / 21-40 / 41-60 / 61-80 / 81-100
+  const [filterStar, setFilterStar] = useState(0)
   // 排序：字段 + 方向（asc/desc）
   const [sortBy, setSortBy] = useState<'total' | 'name' | 'size' | 'taken'>('total')
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc')
@@ -83,24 +117,58 @@ export default function App() {
   const [dateFrom, setDateFrom] = useState('')
   const [dateTo, setDateTo] = useState('')
   const [formatFilter, setFormatFilter] = useState<string>('')
+  // 文件名模糊搜索：与列表/导出/删除共用同一筛选条件
+  const [search, setSearch] = useState('')
+  // 评分状态筛选：''=全部 / unscored=未评分 / local=已本地评分 / ai=已AI评分
+  // 与列表、批量点评、导出、删除共用同一条件，保证「所见即所得」
+  const [scoreStatus, setScoreStatus] = useState<string>('')
   const [showFormatMenu, setShowFormatMenu] = useState(false)
+  // 一键 AI 点评下拉：按筛选结果 / 按勾选照片
+  const [showReviewMenu, setShowReviewMenu] = useState(false)
   // 导出附带文件（用户勾选）：XMP sidecar 与 report.csv/json
   const [writeSidecar, setWriteSidecar] = useState(true)
   const [writeReports, setWriteReports] = useState(true)
-  // RAW 底片目录：按文件名匹配导出
+  // RAW 底片目录：按文件名匹配导出；底片目标目录与照片分开
   const [rawSourceDir, setRawSourceDir] = useState('')
+  const [rawTargetDir, setRawTargetDir] = useState('')
+  // 导出时是否保留源目录层级（如 P0/DSC_1111.JPG）；默认平铺，照片直接落在目标目录
+  const [preserveStructure, setPreserveStructure] = useState(false)
   // 相似组堆叠展开时的成员数据（group_id -> 成员列表）
   const [stackMembers, setStackMembers] = useState<Record<string, PhotoBrief[]>>({})
   const [expandedStack, setExpandedStack] = useState<string | null>(null)
-  const [threshold, setThreshold] = useState(70)
   const [job, setJob] = useState<JobState>({ running: false, stage: '', done: 0, total: 0, detail: '' })
   const [toast, setToast] = useState<{ text: string; kind?: 'ok' | 'error' } | null>(null)
   const [showExport, setShowExport] = useState(false)
   const [showLlm, setShowLlm] = useState(false)
+  const [showScoring, setShowScoring] = useState(false)
+  // 本地可选模型：下载进度轮询
+  const [localModels, setLocalModels] = useState<LocalModelsResponse | null>(null)
   const [rememberKey, setRememberKey] = useState(false)
   // 单张 AI 点评的独立进度（与全局 job 分开：单张点评 total=1，进度条没意义，
   // 这里用「阶段文案 + 耗时计时」来表达"正在做什么"）
   const [reviewing, setReviewing] = useState<{ photoId: number; startedAt: number } | null>(null)
+  // 缩略图上的逐张进度动画：后端每处理完一张就上报一次，进度环在**整个处理期间**
+  // 都留在那张卡片上（0→95% 平滑推进），直到下一张上报或任务结束才收起。
+  type ThumbProgress = { pct: number; kind: 'score' | 'review' }
+  const [thumbProgress, setThumbProgress] = useState<Record<number, ThumbProgress>>({})
+  const thumbTick = useRef<Record<number, number>>({})
+  const thumbFade = useRef<Record<number, number>>({})
+  const lastThumbKey = useRef('')
+  // 当前正在播放进度动画的卡片：后端「开始处理」与「处理完成」都会上报同一个
+  // photo_id，这里去重，避免完成后把同一张的百分比重新从 0 开始。
+  const activeThumbIdRef = useRef<number | null>(null)
+  // 当前缩略列表的显示顺序，提交点评时带给后端，保证从第一张开始顺序处理
+  const displayOrderRef = useRef<number[]>([])
+  // 评分动画收起后，真实总分要等融合阶段才落库；这段时间先把卡片标记为已评分，
+  // 否则用户会看到「评分完成 → 又变回待评分」的回退。
+  const [locallyDone, setLocallyDone] = useState<Set<number>>(new Set())
+  // 批量 AI 点评：按筛选条件或多选，先预览张数再提交
+  // 导出成功后隐藏上一轮扫描完成摘要，避免和「导出成功」提示并存
+  const [hideDoneStrip, setHideDoneStrip] = useState(false)
+  const [showBatchReview, setShowBatchReview] = useState(false)
+  const [batchReviewCount, setBatchReviewCount] = useState(0)
+  const [batchReviewMode, setBatchReviewMode] = useState<'ids' | 'topn'>('ids')
+  const [batchReviewPending, setBatchReviewPending] = useState<'filter' | 'selected'>('filter')
   const [elapsed, setElapsed] = useState(0)
   const [showSpec, setShowSpec] = useState(false)
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; photo: PhotoBrief } | null>(null)
@@ -110,19 +178,56 @@ export default function App() {
   const [lightboxPan, setLightboxPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
   const dragRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null)
   const [plan, setPlan] = useState<ExportPlanResponse | null>(null)
+  // 物理删除：范围沿用 exportMode，底片可选并单独给目录
+  const [deleteRaw, setDeleteRaw] = useState(false)
+  const [deleteRawDir, setDeleteRawDir] = useState('')
+  const [showDelete, setShowDelete] = useState(false)
+  const [deletePlan, setDeletePlan] = useState<DeletePlanResponse | null>(null)
   const [scoreOverride, setScoreOverride] = useState('')
   const [busy, setBusy] = useState(false)
   const toastTimer = useRef<number | null>(null)
+  // 记录当前提示的存活截止时间：任务完成提示不能覆盖用户主动操作的结果提示
+  // （例如导出成功后，迟到的「扫描与评分完成」不该把「导出成功」顶掉）
+  const toastRef = useRef<{ text: string; kind?: 'ok' | 'error'; until: number } | null>(null)
   const wasRunning = useRef(false)
+  // RAW 底片目录默认跟随当前扫描路径；用户一旦手动改过就以手动值为准
+  const rawSourceTouched = useRef(false)
+  const deleteRawDirTouched = useRef(false)
   // 目标目录：优先用户显式设置 → 源目录下的 like/ → 空（未选源目录时）
   const effectiveTarget = cfg?.target_dir || likeDirOf(cfg?.source_dir) || cfg?.default_target_dir || ''
   /** 导出范围说明：跟随当前视图，避免用户误以为导的是当前源目录。 */
   const scopeLabel = view === 'favorite' ? '收藏' : view === 'history' ? '历史评分' : '本次扫描结果'
+  /** 当前生效的分数筛选：选了星级就以星级区间为准，否则用最低分滑块。 */
+  const scoreFilter = useMemo(
+    () => filterStar > 0
+      ? starRange(filterStar)
+      : { min_score: minScore > 0 ? minScore : undefined, max_score: undefined },
+    [filterStar, minScore],
+  )
+  /** 评分状态筛选项的中文标签（筛选摘要与下拉框共用）。 */
+  const SCORE_STATUS_LABEL: Record<string, string> = {
+    unscored: '未评分', local: '已本地评分', ai: '已AI评分',
+  }
+  /** 当前生效的列表筛选条件摘要，用于「按筛选条件导出」的所见即所得说明。 */
+  const filterDesc = [
+    filterCat ? `分类「${cfg?.categories[filterCat] || filterCat}」` : '',
+    scoreStatus ? `评分状态「${SCORE_STATUS_LABEL[scoreStatus] || scoreStatus}」` : '',
+    filterStar > 0 ? `${filterStar} 星` : minScore > 0 ? `最低 ${minScore} 分` : '',
+    dateFrom ? `${dateFrom} 起` : '',
+    dateTo ? `${dateTo} 止` : '',
+    formatFilter ? `格式 ${formatFilter}` : '',
+    search.trim() ? `文件名含「${search.trim()}」` : '',
+  ].filter(Boolean).join(' · ')
 
   const notify = useCallback((text: string, kind: 'ok' | 'error' = 'ok') => {
+    const until = Date.now() + 4200
     setToast({ text, kind })
+    toastRef.current = { text, kind, until }
     if (toastTimer.current) window.clearTimeout(toastTimer.current)
-    toastTimer.current = window.setTimeout(() => setToast(null), 4200)
+    toastTimer.current = window.setTimeout(() => {
+      setToast(null)
+      toastRef.current = null
+    }, 4200)
   }, [])
 
   // 主题
@@ -138,29 +243,66 @@ export default function App() {
     }).catch((e) => notify(String(e), 'error'))
   }, [notify])
 
-  // 进度轮询
+  // RAW 底片目录默认 = 当前扫描路径（cfg.source_dir）。用户改过扫描路径且未手动
+  // 指定底片目录时自动跟随；一旦手动编辑过底片目录（含清空）就不再覆盖。
+  const scanRoot = cfg?.source_dir || ''
   useEffect(() => {
-    const t = window.setInterval(() => {
-      api.getProgress().then(setJob).catch(() => {})
-    }, 900)
-    return () => window.clearInterval(t)
+    if (!scanRoot) return
+    if (!rawSourceTouched.current) setRawSourceDir(scanRoot)
+    if (!deleteRawDirTouched.current) setDeleteRawDir(scanRoot)
+  }, [scanRoot])
+
+  // 进度轮询：任务运行时高频（800ms），空闲时降频（4s）。
+  // 旧实现是固定 900ms 的 setInterval —— 空闲时也一直在打接口，
+  // 而且慢请求会叠加（上一笔没回来下一笔又发出去了）。
+  // 改成 setTimeout 链 + 在途保护：上一笔没返回就不再发新的。
+  useEffect(() => {
+    let alive = true
+    let timer: number | undefined
+    let inflight = false
+    const tick = async () => {
+      if (inflight) return
+      inflight = true
+      let running = false
+      try {
+        const j = await api.getProgress()
+        if (alive) {
+          setJob(j)
+          running = j.running
+        }
+      } catch {
+        /* 瞬时失败忽略，下一轮再试 */
+      } finally {
+        inflight = false
+      }
+      if (alive) timer = window.setTimeout(tick, running ? 800 : 4000)
+    }
+    tick()
+    return () => {
+      alive = false
+      if (timer) window.clearTimeout(timer)
+    }
   }, [])
 
   // 拉取照片列表：历史/收藏视图跨目录分页，source 视图只看当前源目录。
   // 始终从第 0 页重新加载；「加载更多」单独走 loadMore 追加，避免重复渲染整页。
-  const listParams = useCallback((offset: number) => ({
-    limit: PAGE_SIZE, offset, scope: view === 'source' ? 'source' : view,
+  const listParams = useCallback((offset: number, limit: number = PAGE_SIZE) => ({
+    limit, offset, scope: view === 'source' ? 'source' : view,
     sort: sortBy, order: sortDir,
     category: filterCat || undefined,
-    min_score: minScore > 0 ? minScore : undefined,
+    min_score: scoreFilter.min_score,
+    max_score: scoreFilter.max_score,
     date_from: dateFrom || undefined,
     date_to: dateTo || undefined,
     formats: formatFilter || undefined,
-  }), [view, sortBy, sortDir, filterCat, minScore, dateFrom, dateTo, formatFilter])
+    search: search.trim() || undefined,
+    score_status: scoreStatus || undefined,
+  }), [view, sortBy, sortDir, filterCat, scoreFilter, dateFrom, dateTo, formatFilter, search, scoreStatus])
 
   const refreshPhotos = useCallback(async () => {
     try {
       setPage(0)
+      pageRef.current = 0
       const r = await api.listPhotos(listParams(0))
       setPhotos(r.items)
       setPhotoTotal(r.total)
@@ -178,26 +320,85 @@ export default function App() {
       const r = await api.listPhotos(listParams(nextPage * PAGE_SIZE))
       setPhotos((prev) => [...prev, ...r.items])
       setPage(nextPage)
+      pageRef.current = nextPage
     } catch (e) {
       notify(String(e), 'error')
     }
   }, [listParams, page, notify])
 
+  // 扫描/评分进行中的列表刷新：保留用户已点开的「加载更多」页，
+  // 只更新这些照片的分数与状态，不再重置回第一页把展开内容冲掉。
+  const refreshPhotosKeepLoaded = useCallback(async () => {
+    try {
+      const limit = (pageRef.current + 1) * PAGE_SIZE
+      const r = await api.listPhotos(listParams(0, limit))
+      setPhotos(r.items)
+      setPhotoTotal(r.total)
+      api.categoryCounts(view === 'source' ? 'source' : view).then(setCatCounts).catch(() => {})
+      api.historyStats().then(setHistStats).catch(() => {})
+    } catch (e) {
+      notify(String(e), 'error')
+    }
+  }, [listParams, view, notify])
+
+  // 评分中每个进度 tick 都会触发一次列表刷新；已加载多页时每 tick 全量重拉
+  // 既浪费带宽也会让缩略图闪动。这里限制成最快 2s 一次，且同一时刻只发一笔请求。
+  const listRefreshAt = useRef(0)
+  const listRefreshing = useRef(false)
+  const refreshPhotosThrottled = useCallback(async () => {
+    const now = Date.now()
+    if (listRefreshing.current || now - listRefreshAt.current < 2000) return
+    listRefreshAt.current = now
+    listRefreshing.current = true
+    try {
+      await refreshPhotosKeepLoaded()
+    } finally {
+      listRefreshing.current = false
+    }
+  }, [refreshPhotosKeepLoaded])
+
   useEffect(() => { refreshPhotos() }, [refreshPhotos])
+
+  // 启动时加载运行状态（此前只在任务完成后刷新，刚打开时一直显示空值）
+  useEffect(() => { api.getStatus().then(setStatus).catch(() => {}) }, [])
+
+  // 设置弹窗打开时拉取本地模型状态；安装进行中持续轮询进度
+  useEffect(() => {
+    if (!showLlm && !showScoring) return
+    api.localModels().then(setLocalModels).catch(() => {})
+  }, [showLlm, showScoring])
+  useEffect(() => {
+    if (!showLlm || !localModels?.job.running) return
+    const timer = window.setInterval(() => {
+      api.localModels().then((r) => {
+        setLocalModels(r)
+        if (!r.job.running && r.job.done) {
+          api.getConfig().then(setCfg).catch(() => {})
+          api.getStatus().then(setStatus).catch(() => {})
+          notify(`本地模型已下载并自动启用：${r.models.find((m) => m.active)?.name || '未知模型'}`)
+        }
+      }).catch(() => {})
+    }, 800)
+    return () => window.clearInterval(timer)
+  }, [showLlm, localModels?.job.running])
 
   // 任务进行中刷新照片列表；完成后刷新状态并提示结果
   useEffect(() => {
     if (job.running && (job.stage === 'scan' || job.stage === 'analyze')) {
-      refreshPhotos()
+      refreshPhotosThrottled()
     }
     if (wasRunning.current && !job.running) {
       refreshPhotos()
       api.getStatus().then(setStatus).catch(() => {})
       if (job.stage === 'error') notify(`处理失败：${job.detail}`, 'error')
-      else if (job.stage === 'done') notify('扫描与评分完成')
+      else if (job.stage === 'done') {
+        // 用户刚操作完（如导出成功）时，迟到的任务完成提示不覆盖已有结果
+        const showing = toastRef.current
+        if (!showing || showing.until <= Date.now()) notify('扫描与评分完成')
+      }
     }
     wasRunning.current = job.running
-  }, [job.running, job.stage, job.done, job.detail, refreshPhotos, notify])
+  }, [job.running, job.stage, job.done, job.detail, refreshPhotos, refreshPhotosThrottled, notify])
 
   // 详情面板跟随「最后勾选的一张」；取消勾选后回退到上一个勾选的
   useEffect(() => {
@@ -246,6 +447,20 @@ export default function App() {
     setSelected(new Set())
     setActiveId(null)
     setDetail(null)
+    anchorIdRef.current = null
+  }
+
+  /** 当前是否有筛选条件生效（用于空状态提示：区分"没扫描"与"筛选后为空"）。 */
+  const hasActiveFilter = !!(filterCat || scoreStatus || filterStar > 0 || minScore > 0 || dateFrom || dateTo || formatFilter || search.trim())
+  const clearAllFilters = () => {
+    setFilterCat('')
+    setScoreStatus('')
+    setFilterStar(0)
+    setMinScore(0)
+    setDateFrom('')
+    setDateTo('')
+    setFormatFilter('')
+    setSearch('')
   }
 
   // 收藏：乐观更新列表与详情，失败时回滚提示
@@ -331,9 +546,17 @@ export default function App() {
   }
   const zoomAt = (factor: number, clientX?: number, clientY?: number) => {
     setLightboxZoom((z) => {
-      const next = Math.max(0.25, Math.min(8, z * factor))
-      // 以鼠标位置为中心缩放：调整 pan 使光标下的图像点保持不动
-      if (clientX != null && clientY != null && z > 0) {
+      let next = Math.max(0.25, Math.min(8, z * factor))
+      // 浮点累积（如 1.12 × 1/1.12）会让 next 停在 1.0000000000000002，
+      // 钳回精确 1 才能可靠触发归位。
+      if (Math.abs(next - 1) < 0.01) next = 1
+      if (next <= 1) {
+        // 缩回原始比例：平移失去意义，无条件归零，避免图片卡在拖动后的偏移位置。
+        // 无论缩放来自滚轮（带坐标）还是按钮/键盘（无坐标），都必须归位。
+        setLightboxPan({ x: 0, y: 0 })
+      } else if (clientX != null && clientY != null) {
+        // 以鼠标位置为中心缩放：调整 pan 使光标下的图像点保持不动。
+        // 注意从 z=1 放大时也要走此分支，保留"指向哪里放大哪里"的原有手感。
         const rect = (document.querySelector('.lightbox-stage') as HTMLElement | null)?.getBoundingClientRect()
         if (rect) {
           const cx = clientX - rect.left - rect.width / 2
@@ -343,16 +566,31 @@ export default function App() {
             y: cy - (cy - p.y) * (next / z),
           }))
         }
-      } else if (next === 1) {
-        setLightboxPan({ x: 0, y: 0 })
       }
       return next
     })
   }
 
+  /** 全选当前已加载的照片（等同资源管理器的 Ctrl+A）。 */
+  const selectAll = useCallback(() => {
+    setSelected(new Set(photos.map((p) => p.id)))
+  }, [photos])
+
   useEffect(() => {
-    if (lightboxId == null && !showInfo && !ctxMenu) return
     const onKey = (e: KeyboardEvent) => {
+      // Ctrl+A：全选当前已加载的照片（资源管理器语义），
+      // 输入框内不拦截，避免影响文本编辑。
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'a' || e.key === 'A')) {
+        const el = document.activeElement
+        const tag = el?.tagName || ''
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || (el as HTMLElement)?.isContentEditable) return
+        if (lightboxId == null && !showInfo && !ctxMenu) {
+          e.preventDefault()
+          selectAll()
+        }
+        return
+      }
+      if (lightboxId == null && !showInfo && !ctxMenu) return
       if (e.key === 'Escape') {
         setLightboxId(null); setShowInfo(false); setCtxMenu(null)
       } else if (lightboxId != null) {
@@ -365,7 +603,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [lightboxId, showInfo, ctxMenu, photos, resetView])
+  }, [lightboxId, showInfo, ctxMenu, photos, resetView, selectAll])
 
   const startScan = async () => {
     try {
@@ -374,10 +612,13 @@ export default function App() {
       // 否则换目录后 selected 里残留旧照片 id，导出数量会显示错。
       setSelected(new Set())
       setExcluded(new Set())
+      setLocallyDone(new Set())
       setActiveId(null)
       setDetail(null)
+      anchorIdRef.current = null
       setView('source')
       setFilterCat('')
+      setScoreStatus('')
       setMinScore(0)
       await api.setConfig({
         source_dir: cfg?.source_dir,
@@ -388,10 +629,42 @@ export default function App() {
         llm_model: cfg?.llm_model,
         llm_api_key: (cfg as any)?.llm_api_key,
         llm_top_n: cfg?.llm_top_n,
+        llm_score_weight: cfg?.llm_score_weight,
       })
       await api.scan({ source_dir: cfg?.source_dir })
+      setHideDoneStrip(false)
       setStep('score')
       notify('扫描已启动')
+    } catch (e) {
+      notify(String(e), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /**
+   * 重新评分：清空当前目录的旧本地评分后重算。
+   *
+   * 与「开始扫描」的区别：不重新扫描文件（照片已在库里）、不重复生成缩略图，
+   * 只重跑 L1 算法 + L2 分类 + L3 融合。大模型点评缓存保留，不重复计费。
+   */
+  const startRescore = async () => {
+    try {
+      setBusy(true)
+      setSelected(new Set())
+      setExcluded(new Set())
+      setLocallyDone(new Set())
+      setActiveId(null)
+      setDetail(null)
+      anchorIdRef.current = null
+      setView('source')
+      setFilterCat('')
+      setScoreStatus('')
+      setMinScore(0)
+      await api.rescore({ source_dir: cfg?.source_dir })
+      setHideDoneStrip(false)
+      setStep('score')
+      notify('重新评分已启动，将使用最新算法重新计算')
     } catch (e) {
       notify(String(e), 'error')
     } finally {
@@ -406,17 +679,29 @@ export default function App() {
   const reviewOne = async (photoId: number) => {
     try {
       setBusy(true)
-      await api.review({ photo_ids: [photoId], detail: 'low' })
-      setReviewing({ photoId, startedAt: Date.now() })
+      const submittedAt = Date.now()
+      await api.review({ photo_ids: [photoId], sort_ids: [photoId], detail: 'low' })
+      setReviewing({ photoId, startedAt: submittedAt })
+      // 后端要等轮到这张时才上报 photo_id；点击后先在对应缩略图上启动
+      // 进度环，等待模型期间也有持续推进的百分比，而不是静态「AI」字样。
+      animateThumb(photoId, 'review')
       notify('AI 点评已提交，正在等待模型返回…')
+      let seenRunning = false
       const poll = window.setInterval(async () => {
         try {
           const j = await api.getProgress()
           setJob(j)   // 关键：同步全局进度，界面上的阶段指示器才会动
-          if (!j.running) {
+          if (j.running) seenRunning = true
+          // 后端线程刚启动时第一次轮询可能拿到上一轮任务的 done，
+          // 必须等任务真正跑起来（或提交后超过 1.5s）才允许判定完成。
+          if (!j.running && (seenRunning || Date.now() - submittedAt > 1500)) {
             window.clearInterval(poll)
             setReviewing(null)
+            // 缓存命中时后端不会上报 photo_id，全局清理条件不成立；
+            // 这里显式收尾，避免进度环永远停在 95%。
+            clearThumbAll()
             reloadDetail()
+            refreshPhotos()
             api.getStatus().then(setStatus).catch(() => {})
             if (j.stage === 'error') {
               notify(`AI 点评失败：${j.detail}`, 'error')
@@ -439,21 +724,112 @@ export default function App() {
     }
   }
 
+  /** 批量点评请求参数：mode=filter 按当前筛选结果，mode=selected 按勾选 id。 */
+  const reviewPayload = useCallback((mode: 'filter' | 'selected') => ({
+    photo_ids: mode === 'selected' ? Array.from(selected) : [],
+    // 勾选顺序可能是乱的（Set 按点击时间），这里按缩略列表顺序重排，
+    // 后端也会以这个顺序逐张点评，进度从上到下依次亮起。
+    sort_ids: displayOrderRef.current,
+    use_filter: mode === 'filter',
+    scope: view === 'source' ? 'source' : view,
+    category: filterCat || undefined,
+    min_score: scoreFilter.min_score,
+    max_score: scoreFilter.max_score,
+    date_from: dateFrom || undefined,
+    date_to: dateTo || undefined,
+    formats: formatFilter || undefined,
+    search: search.trim() || undefined,
+    score_status: scoreStatus || undefined,
+    detail: 'low',
+  }), [selected, view, filterCat, scoreFilter, dateFrom, dateTo, formatFilter, search, scoreStatus])
+
+  /** 打开批量点评确认框：先取将点评的张数（不启动任务、不计费）。 */
+  const openBatchReview = async (mode: 'filter' | 'selected') => {
+    if (!cfg?.llm_has_key) { setShowLlm(true); return }
+    if (mode === 'selected' && selected.size === 0) {
+      notify('请先勾选要点评的照片', 'error')
+      return
+    }
+    try {
+      setBusy(true)
+      const payload = reviewPayload(mode)
+      const r = await api.reviewCount(payload)
+      if (r.count === 0) { notify('没有符合当前条件的照片', 'error'); return }
+      setBatchReviewCount(r.count)
+      setBatchReviewMode(r.mode)
+      setBatchReviewPending(mode)
+      setShowBatchReview(true)
+    } catch (e) {
+      notify(String(e), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /** 确认执行批量点评：复用全局 job 进度条，完成后刷新。 */
+  const doBatchReview = async () => {
+    try {
+      setBusy(true)
+      const submittedAt = Date.now()
+      await api.review(reviewPayload(batchReviewPending))
+      setShowBatchReview(false)
+      notify(`已提交 ${batchReviewCount} 张点评，正在处理…`)
+      // 全局 job 轮询（每 900ms）会推进度；这里单独轮询检测结果完成
+      let seenRunning = false
+      const poll = window.setInterval(async () => {
+        try {
+          const j = await api.getProgress()
+          setJob(j)
+          if (j.running) seenRunning = true
+          // 忽略提交瞬间拿到的上一轮任务结果
+          if (!j.running && (seenRunning || Date.now() - submittedAt > 1500)) {
+            window.clearInterval(poll)
+            clearThumbAll()
+            refreshPhotos()
+            api.getStatus().then(setStatus).catch(() => {})
+            if (j.stage === 'error') notify(`AI 点评失败：${j.detail}`, 'error')
+            else {
+              try {
+                const d = JSON.parse(j.detail || '{}')
+                notify(d.total ? `AI 点评完成（${d.ok}/${d.total} 成功）` : 'AI 点评完成')
+              } catch { notify('AI 点评完成') }
+            }
+          }
+        } catch { /* 轮询失败继续等 */ }
+      }, 800)
+    } catch (e) {
+      notify(String(e), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const openExport = async () => {
     try {
-      const p = await api.exportPlan({
-        target_dir: cfg?.target_dir || undefined,
-        mode: cfg?.copy_mode,
-        min_score: exportMode === 'threshold' ? threshold : undefined,
-        selected_ids: exportMode === 'selected' ? Array.from(selected) : undefined,
-        // 按勾选导出时尊重用户逐张选择，不再做连拍组自动去重
-        keep_only_best_in_group: exportMode === 'threshold',
-        // 导出范围跟随当前视图：历史/收藏视图导出的就是那一批
-        scope: view === 'source' ? 'source' : view,
+      // 按筛选条件导出：与列表使用同一套条件（分类/最低分/日期/格式/视图范围），
+      // 所见即所得；按勾选导出时则用明确的 id 集合。
+      const filterScope = view === 'source' ? 'source' : view
+      const filterArgs = exportMode === 'filter' ? {
+        category: filterCat || undefined,
+        min_score: scoreFilter.min_score,
+        max_score: scoreFilter.max_score,
+        scope: filterScope,
         date_from: dateFrom || undefined,
         date_to: dateTo || undefined,
         formats: formatFilter || undefined,
+        search: search.trim() || undefined,
+        score_status: scoreStatus || undefined,
+      } : { scope: filterScope }
+      const p = await api.exportPlan({
+        target_dir: cfg?.target_dir || undefined,
+        mode: cfg?.copy_mode,
+        selected_ids: exportMode === 'selected' ? Array.from(selected) : undefined,
+        // 按筛选条件导出时与列表堆叠展示一致：连拍组只导出组内最优；按勾选导出尊重逐张选择
+        keep_only_best_in_group: exportMode === 'filter',
+        ...filterArgs,
         raw_source_dir: rawSourceDir || undefined,
+        raw_target_dir: rawTargetDir || undefined,
+        preserve_structure: preserveStructure,
       })
       setPlan(p)
       setShowExport(true)
@@ -466,26 +842,134 @@ export default function App() {
     if (!plan) return
     try {
       setBusy(true)
-      const r = await api.exportRun({
-        target_dir: plan.target_dir!,
-        mode: plan.mode,
-        min_score: exportMode === 'threshold' ? threshold : undefined,
-        selected_ids: exportMode === 'selected' ? Array.from(selected) : undefined,
-        keep_only_best_in_group: exportMode === 'threshold',
-        scope: view === 'source' ? 'source' : view,
+      const filterScope = view === 'source' ? 'source' : view
+      const filterArgs = exportMode === 'filter' ? {
+        category: filterCat || undefined,
+        min_score: scoreFilter.min_score,
+        max_score: scoreFilter.max_score,
+        scope: filterScope,
         date_from: dateFrom || undefined,
         date_to: dateTo || undefined,
         formats: formatFilter || undefined,
+        search: search.trim() || undefined,
+        score_status: scoreStatus || undefined,
+      } : { scope: filterScope }
+      const r = await api.exportRun({
+        target_dir: plan.target_dir!,
+        mode: plan.mode,
+        selected_ids: exportMode === 'selected' ? Array.from(selected) : undefined,
+        keep_only_best_in_group: exportMode === 'filter',
+        ...filterArgs,
         raw_source_dir: rawSourceDir || undefined,
+        raw_target_dir: plan.raw_target_dir || undefined,
+        preserve_structure: preserveStructure,
         write_sidecar: writeSidecar,
         write_reports: writeReports,
       })
-      notify(`导出完成：${r.copied + r.moved} 张照片${r.raw_copied ? ` + ${r.raw_copied} 张底片` : ''}${r.failed ? `，${r.failed} 失败` : ''}`)
+      notify(`导出成功：${r.copied + r.moved} 张照片${r.raw_copied ? ` + ${r.raw_copied} 张底片` : ''}${r.failed ? `，${r.failed} 失败` : ''}`)
+      setHideDoneStrip(true)
       setShowExport(false)
     } catch (e) {
       notify(String(e), 'error')
     } finally {
       setBusy(false)
+    }
+  }
+
+  /** 删除请求共用的筛选参数：与导出同一套（exportMode 决定范围）。 */
+  const deleteArgs = useCallback(() => {
+    const filterScope = view === 'source' ? 'source' : view
+    const filters = exportMode === 'filter' ? {
+      category: filterCat || undefined,
+      min_score: scoreFilter.min_score,
+      max_score: scoreFilter.max_score,
+      scope: filterScope,
+      date_from: dateFrom || undefined,
+      date_to: dateTo || undefined,
+      formats: formatFilter || undefined,
+      search: search.trim() || undefined,
+      score_status: scoreStatus || undefined,
+      keep_only_best_in_group: true,
+    } : { scope: filterScope, keep_only_best_in_group: false }
+    return {
+      ...filters,
+      selected_ids: exportMode === 'selected' ? Array.from(selected) : undefined,
+      delete_raw: deleteRaw,
+      raw_source_dir: deleteRaw ? deleteRawDir || undefined : undefined,
+    }
+  }, [view, exportMode, filterCat, scoreFilter, dateFrom, dateTo, formatFilter, search, scoreStatus, selected, deleteRaw, deleteRawDir])
+
+  /** 打开删除确认弹窗：先取清单（dry-run，不删任何文件）。 */
+  const openDelete = async () => {
+    try {
+      setBusy(true)
+      const p = await api.deletePlan(deleteArgs())
+      setDeletePlan(p)
+      setShowDelete(true)
+    } catch (e) {
+      notify(String(e), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /** 删除成功后清理本地状态并刷新列表。ids 为确定要移除的照片 id。 */
+  const afterDeleted = useCallback((ids: number[]) => {
+    const gone = new Set(ids)
+    setSelected((prev) => new Set([...prev].filter((id) => !gone.has(id))))
+    setExcluded((prev) => new Set([...prev].filter((id) => !gone.has(id))))
+    setPhotos((prev) => prev.filter((p) => !gone.has(p.id)))
+    if (activeId != null && gone.has(activeId)) { setActiveId(null); setDetail(null) }
+    if (lightboxId != null && gone.has(lightboxId)) setLightboxId(null)
+    refreshPhotos()
+  }, [activeId, lightboxId, refreshPhotos])
+
+  /** 执行批量物理删除（清单确认后）。 */
+  const doDelete = async () => {
+    if (!deletePlan) return
+    try {
+      setBusy(true)
+      const r = await api.deleteRun({ ...deleteArgs(), confirm: true })
+      notify(`删除成功：${r.deleted} 张照片${r.raw_deleted ? ` + ${r.raw_deleted} 张底片` : ''}${r.failed_count ? `，${r.failed_count} 失败` : ''}`)
+      afterDeleted(deletePlan.items.map((i) => i.photo_id))
+      setShowDelete(false)
+      setDeletePlan(null)
+    } catch (e) {
+      notify(String(e), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /** 全屏预览里的单张物理删除：带二次确认，底片目录沿用删除卡片里的设置。 */
+  const deleteOne = async (p: PhotoBrief) => {
+    if (!window.confirm(`确定要永久删除「${p.name}」吗？此操作不可恢复、不进回收站。`)) return
+    try {
+      setBusy(true)
+      const r = await api.deleteRun({
+        selected_ids: [p.id], scope: view === 'source' ? 'source' : view,
+        keep_only_best_in_group: false,
+        delete_raw: deleteRaw, raw_source_dir: deleteRaw ? deleteRawDir || undefined : undefined,
+        confirm: true,
+      })
+      notify(`已永久删除「${p.name}」${r.raw_deleted ? ` + ${r.raw_deleted} 张底片` : ''}${r.failed_count ? `，${r.failed_count} 失败` : ''}`)
+      afterDeleted([p.id])
+    } catch (e) {
+      notify(String(e), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /** 全屏预览里评星覆写：直接写区间代表分，与详情面板同一通道。 */
+  const setLightboxStar = async (p: PhotoBrief, star: number) => {
+    const v = starToScore(star)
+    try {
+      await api.setOverride({ photo_id: p.id, total_score: v })
+      notify(`已覆写为 ${star} 星（${v} 分）`)
+      refreshPhotos()
+    } catch (e) {
+      notify(String(e), 'error')
     }
   }
 
@@ -517,6 +1001,148 @@ export default function App() {
     }
     return out
   }, [photos])
+  // 渲染期同步显示顺序，供稍后提交的点评请求使用（避免依赖数组引用后定义的变量）
+  displayOrderRef.current = displayPhotos.map((d) => d.photo.id)
+
+  /** 上一张收尾：进度定格 100%，短暂显示后移除，并记下「这张已评分」。 */
+  const finishThumb = useCallback((id: number) => {
+    if (thumbTick.current[id]) { window.clearInterval(thumbTick.current[id]); delete thumbTick.current[id] }
+    if (thumbFade.current[id]) { window.clearTimeout(thumbFade.current[id]); delete thumbFade.current[id] }
+    setThumbProgress((prev) => prev[id] ? { ...prev, [id]: { ...prev[id], pct: 100 } } : prev)
+    setLocallyDone((prev) => prev.has(id) ? prev : new Set(prev).add(id))
+    thumbFade.current[id] = window.setTimeout(() => {
+      setThumbProgress((prev) => {
+        const next = { ...prev }
+        delete next[id]
+        return next
+      })
+      delete thumbFade.current[id]
+    }, 350)
+  }, [])
+
+  /** 所有进度环立即收起（任务结束/切换任务时）。 */
+  const clearThumbAll = useCallback(() => {
+    // 最后一张没有「下一张」来触发 finishThumb，这里补记已评分状态
+    if (activeThumbIdRef.current != null) {
+      const id = activeThumbIdRef.current
+      setLocallyDone((prev) => prev.has(id) ? prev : new Set(prev).add(id))
+    }
+    Object.values(thumbTick.current).forEach((t) => window.clearInterval(t))
+    Object.values(thumbFade.current).forEach((t) => window.clearTimeout(t))
+    thumbTick.current = {}
+    thumbFade.current = {}
+    activeThumbIdRef.current = null
+    setThumbProgress({})
+  }, [])
+
+  /**
+   * 把进度环切到某张卡片：先让上一张收尾，然后新卡片的百分比在 3 秒内
+   * 从 0 平滑涨到 95% 并保持，直到下一张上报或任务结束。
+   * 这样无论轮询间隔多长，用户随时都能看到「正在处理」的那张卡片上的进度。
+   */
+  const animateThumb = useCallback((id: number, kind: ThumbProgress['kind']) => {
+    // 同一张的「开始」与「完成」两次上报只播一次动画
+    if (activeThumbIdRef.current === id && thumbTick.current[id]) return
+    activeThumbIdRef.current = id
+    Object.keys(thumbTick.current).forEach((k) => {
+      if (Number(k) !== id) finishThumb(Number(k))
+    })
+    if (thumbTick.current[id]) window.clearInterval(thumbTick.current[id])
+    if (thumbFade.current[id]) window.clearTimeout(thumbFade.current[id])
+    const startedAt = Date.now()
+    const RAMP = 3000
+    setThumbProgress((prev) => ({ ...prev, [id]: { pct: 0, kind } }))
+    thumbTick.current[id] = window.setInterval(() => {
+      const pct = Math.min(95, Math.round(((Date.now() - startedAt) / RAMP) * 95))
+      setThumbProgress((prev) => prev[id] ? { ...prev, [id]: { ...prev[id], pct } } : prev)
+    }, 80)
+  }, [finishThumb])
+
+  // 后端逐张上报：analyze 的 detail 是文件名，llm 的 detail 是 photo_id=N。
+  // 只有 (stage, done, detail) 都变了才是一次新上报，避免轮询重复触发动画。
+  useEffect(() => {
+    const active = job.running && (job.stage === 'analyze' || job.stage === 'llm')
+    if (!active) {
+      // 单张点评缓存命中时后端不上报 photo_id，lastThumbKey 一直为空；
+      // 只要前端自己开过动画（activeThumbIdRef 有值）也要收尾，
+      // 否则进度环会永远停在 95%。
+      if (lastThumbKey.current || activeThumbIdRef.current != null) {
+        clearThumbAll()
+        lastThumbKey.current = ''
+      }
+      return
+    }
+    const key = `${job.stage}|${job.done}|${job.detail}`
+    if (!job.detail || key === lastThumbKey.current) return
+    lastThumbKey.current = key
+
+    let id: number | null = null
+    if (job.stage === 'llm') {
+      const m = /photo_id=(\d+)/.exec(job.detail)
+      if (m) id = Number(m[1])
+    } else {
+      // 失败上报会是「跳过 xxx.JPG」，去掉前缀后再按文件名/相对路径匹配
+      const name = job.detail.replace(/^跳过\s*/, '')
+      id = photos.find((p) => p.name === name)?.id
+        ?? photos.find((p) => p.rel_path.toLowerCase().endsWith(`/${name.toLowerCase()}`))?.id
+        ?? null
+    }
+    // 完成后上报的是同一个 photo_id，activeThumbIdRef 已去重，不会重启动画
+    if (id != null) animateThumb(id, job.stage === 'llm' ? 'review' : 'score')
+  }, [job.running, job.stage, job.done, job.detail, photos, animateThumb, clearThumbAll])
+
+  // 卸载时清掉所有动画计时器
+  useEffect(() => () => {
+    Object.values(thumbTick.current).forEach((t) => window.clearInterval(t))
+    Object.values(thumbFade.current).forEach((t) => window.clearTimeout(t))
+  }, [])
+
+  /**
+   * 卡片选择：交互语义与 Windows 资源管理器一致。
+   *
+   * - 普通点击：单选（清空其它，只留这一张），并把它设为区间锚点；
+   * - Ctrl+点击：加选/取消这一张，不影响其它，锚点移到这一张；
+   * - Shift+点击：选中锚点到目标之间的**连续区间**（替换已有勾选）；
+   * - Ctrl+Shift+点击：在已有勾选基础上**追加**一段连续区间；
+   * - Ctrl+A：全选当前已加载的照片。
+   *
+   * 区间按当前列表的可见顺序计算；堆叠卡片以折叠后显示的那张为准。
+   */
+  const handleCardSelect = (id: number, e: ReactMouseEvent) => {
+    const order = displayPhotos.map((d) => d.photo.id)
+    const targetIdx = order.indexOf(id)
+    if (targetIdx < 0) { toggleSelect(id); return }
+
+    const anchor = anchorIdRef.current
+    const anchorIdx = anchor == null ? -1 : order.indexOf(anchor)
+
+    // 区间两端都必须在当前可见列表里，否则退化为单选
+    if (e.shiftKey && anchorIdx >= 0) {
+      const [from, to] = anchorIdx <= targetIdx ? [anchorIdx, targetIdx] : [targetIdx, anchorIdx]
+      const range = order.slice(from, to + 1)
+      setSelected((prev) => {
+        const next = new Set(prev)
+        // Shift+点击 = 替换为该区间；Ctrl+Shift+点击 = 追加该区间
+        if (!e.ctrlKey && !e.metaKey) next.clear()
+        range.forEach((rid) => next.add(rid))
+        return next
+      })
+      setActiveId(id)
+      return
+    }
+
+    if (e.ctrlKey || e.metaKey) {
+      // Ctrl+点击：加选/取消，锚点移到这一张
+      toggleSelect(id)
+      anchorIdRef.current = id
+      return
+    }
+
+    // 普通点击：单选并重设锚点
+    setSelected(new Set([id]))
+    setActiveId(id)
+    anchorIdRef.current = id
+  }
 
   const currentTemplate = useMemo(() => {
     if (!cfg || !detail?.category) return null
@@ -566,9 +1192,12 @@ export default function App() {
           {STEPS.map((s) => (
             <button
               key={s.key}
-              className="step"
+              className={`step${s.danger ? ' danger' : ''}`}
               aria-current={step === s.key ? 'step' : undefined}
-              onClick={() => setStep(s.key)}
+              onClick={() => {
+                setStep(s.key)
+                document.getElementById(s.target)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+              }}
             >
               <span className="step-no">{s.no}</span>
               <span className="step-title">{s.title}</span>
@@ -577,7 +1206,14 @@ export default function App() {
           ))}
           <div className="rail-note">
             <strong>运行状态</strong><br />
-            模型层 {status?.model_status.available ? '已启用' : '未启用'}<br />
+            在线模型 {(status?.cost?.model || cfg?.llm_model || '未配置').replace(/^MiniMax-/, '')}<br />
+            本地增强 {(() => {
+              const le = status?.local_enhance
+              if (le?.enabled) return `已启用（${le.ready_metrics.length} 个模型 · 融合）`
+              if (le?.pending_metrics?.length) return `已勾选待安装（${le.pending_metrics.length} 个）`
+              return '未启用（可选）'
+            })()}<br />
+            评分模式 {status?.score_mode === 'percentile' ? '批内分位（相对）' : '绝对分（不随批次变化）'}<br />
             分类器 {status?.classifier_status.clip_available ? 'CLIP' : '启发式'}<br />
             已点评 {status?.db.llm_reviews ?? 0} 张
           </div>
@@ -632,7 +1268,16 @@ export default function App() {
               <button className="btn btn-primary" onClick={startScan} disabled={busy || !cfg?.source_dir}>
                 开始扫描
               </button>
+              <button
+                className="btn"
+                onClick={startRescore}
+                disabled={busy || !cfg?.source_dir}
+                title="清空当前目录的旧评分并用最新算法重新评分（不重新扫描文件，大模型点评缓存保留）"
+              >
+                重新评分
+              </button>
               <button className="btn" onClick={() => setShowLlm(true)}>大模型设置</button>
+              <button className="btn" onClick={() => setShowScoring(true)} title="评分基准、AI 权重与本地模型权重">评分模式</button>
               <button className="btn btn-quiet" onClick={async () => {
                 try {
                   const h = await api.llmHealth()
@@ -678,7 +1323,7 @@ export default function App() {
               </div>
             )}
 
-            {!job.running && job.stage === 'done' && lastResult && (
+            {!job.running && job.stage === 'done' && lastResult && !hideDoneStrip && (
               <div className="done-strip">
                 完成：扫描 {lastResult.scanned ?? 0} 张 · 评分 {lastResult.scored ?? 0} 张 ·
                 分类 {lastResult.classified ?? 0} 张 · 相似组 {lastResult.groups ?? 0} ·
@@ -717,6 +1362,52 @@ export default function App() {
                 {minScore > 0 && (
                   <button className="btn btn-sm btn-quiet" onClick={() => setMinScore(0)}>清除</button>
                 )}
+              </div>
+
+              <div className="filter-group">
+                <label className="field-label" style={{ margin: 0 }}>评分状态</label>
+                <select
+                  className="path-input status-select"
+                  value={scoreStatus}
+                  onChange={(e) => setScoreStatus(e.target.value)}
+                  aria-label="按评分状态筛选"
+                >
+                  <option value="">全部</option>
+                  <option value="unscored">未评分</option>
+                  <option value="local">已本地评分</option>
+                  <option value="ai">已AI评分</option>
+                </select>
+              </div>
+
+              <div className="filter-group star-filter">
+                <label className="field-label" style={{ margin: 0 }}>星级</label>
+                <div className="star-chips">
+                  {[0, 1, 2, 3, 4, 5].map((n) => (
+                    <button
+                      key={n}
+                      className={`chip star-chip${filterStar === n ? ' is-on' : ''}`}
+                      aria-pressed={filterStar === n}
+                      title={n === 0 ? '不限星级' : `${starText(n)}（${n === 1 ? 0 : (n - 1) * 20 + 1}–${n * 20} 分）`}
+                      onClick={() => setFilterStar(n)}
+                    >{n === 0 ? '全部' : starText(n)}</button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="filter-group search-filter">
+                <label className="field-label" style={{ margin: 0 }}>文件名</label>
+                <div className="search-box">
+                  <span className="search-icon">⌕</span>
+                  <input
+                    className="path-input search-input" value={search}
+                    placeholder="输入文件名模糊搜索，如 DSC_9485"
+                    onChange={(e) => setSearch(e.target.value)}
+                    aria-label="按文件名搜索"
+                  />
+                  {search && (
+                    <button className="btn btn-sm btn-quiet" onClick={() => setSearch('')}>清除</button>
+                  )}
+                </div>
               </div>
 
               <div className="filter-group">
@@ -796,21 +1487,78 @@ export default function App() {
                 >{sortDir === 'desc' ? '↓ 降序' : '↑ 升序'}</button>
                 <button
                   className="btn btn-sm btn-quiet"
+                  disabled={photos.length === 0} onClick={selectAll}
+                  title="全选当前已加载的照片（Ctrl+A）"
+                >全选</button>
+                <button
+                  className="btn btn-sm btn-quiet"
                   disabled={selected.size === 0} onClick={clearSelection}
                 >取消全选{selected.size > 0 ? ` (${selected.size})` : ''}</button>
+                <span
+                  className="select-hint"
+                  role="note"
+                  title="选择操作：单击=单选 · Ctrl+单击=加选 · Shift+单击=选区间 · Ctrl+Shift+单击=追加区间"
+                >?</span>
+                <span className="review-menu">
+                  <button
+                    className="btn btn-sm btn-review review-trigger"
+                    disabled={busy || job.running || (photoTotal === 0 && selected.size === 0)}
+                    onClick={() => setShowReviewMenu((v) => !v)}
+                    title="批量 AI 点评（已点评的走缓存，不重复计费）"
+                  >✦ 一键 AI 点评<span className="caret">▾</span></button>
+                  {showReviewMenu && (
+                    <>
+                      <div className="menu-backdrop" onClick={() => setShowReviewMenu(false)} />
+                      <div className="review-pop">
+                        <button
+                          className="review-option"
+                          disabled={busy || job.running || photoTotal === 0}
+                          onClick={() => { setShowReviewMenu(false); void openBatchReview('filter') }}
+                          title="对当前筛选结果做 AI 点评"
+                        >
+                          <span>按筛选结果</span>
+                          <small>{photoTotal} 张</small>
+                        </button>
+                        <button
+                          className="review-option"
+                          disabled={busy || job.running || selected.size === 0}
+                          onClick={() => { setShowReviewMenu(false); void openBatchReview('selected') }}
+                          title="对勾选的照片做 AI 点评"
+                        >
+                          <span>按勾选照片</span>
+                          <small>{selected.size > 0 ? `已勾选 ${selected.size} 张` : '未勾选'}</small>
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </span>
               </div>
             </div>
 
             {photos.length === 0 ? (
-              <div className="empty">尚无照片。请在第 01 步选择源目录并点击「开始扫描」。</div>
+              hasActiveFilter ? (
+                <div className="empty empty-filter">
+                  <div className="empty-title">当前筛选条件下没有照片</div>
+                  <div className="empty-sub">照片已经扫描完成，只是没有符合当前筛选条件的结果。可以清除筛选后再看。</div>
+                  <button className="btn btn-sm" onClick={clearAllFilters}>清除全部筛选</button>
+                </div>
+              ) : (
+                <div className="empty">尚无照片。请在第 01 步选择源目录并点击「开始扫描」。</div>
+              )
             ) : (
               <div className="photo-grid">
                 {displayPhotos.map(({ photo: p, stack }) => {
-                  const working = job.running && job.stage === 'analyze' && job.detail === p.name
-                  const status = p.total != null
-                    ? '已评分'
-                    : working ? '评分中…'
-                      : job.running && job.stage === 'scan' ? '发现中' : '待评分'
+                  const prog = thumbProgress[p.id]
+                  const singleReviewing = reviewing?.photoId === p.id
+                  const working = !!prog || singleReviewing ||
+                    (job.running && job.stage === 'analyze' && job.detail === p.name)
+                  const status = prog
+                    ? (prog.kind === 'review' ? 'AI 点评中…' : '评分中…')
+                    : singleReviewing ? 'AI 点评中…'
+                      : p.total != null || locallyDone.has(p.id)
+                        ? '已评分'
+                        : working ? '评分中…'
+                          : job.running && job.stage === 'scan' ? '发现中' : '待评分'
                   const grouped = stack.length > 1
                   const isOpen = grouped && expandedStack === p.group_id
                   return (
@@ -819,7 +1567,14 @@ export default function App() {
                     className={`photo${grouped ? ' is-stack' : ''}`}
                     data-selected={selected.has(p.id)}
                     data-excluded={excluded.has(p.id)}
-                    onClick={() => toggleSelect(p.id)}
+                    data-working={working || undefined}
+                    title="单击勾选 · Ctrl+单击加选 · Shift+单击选区间 · Ctrl+Shift+单击追加区间 · 双击全屏预览"
+                    onClick={(e) => handleCardSelect(p.id, e)}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation()
+                      setLightboxId(p.id)
+                      resetView()
+                    }}
                     onContextMenu={(e) => {
                       e.preventDefault()
                       setCtxMenu({ x: e.clientX, y: e.clientY, photo: p })
@@ -830,6 +1585,28 @@ export default function App() {
                       {grouped && <span className="stack-layer stack-layer-2" />}
                       {grouped && <span className="stack-layer stack-layer-1" />}
                       <img src={p.thumb_url} alt={p.name} loading="lazy" />
+                      {prog && (
+                        <div className="thumb-progress" data-kind={prog.kind} aria-label={`${prog.kind === 'review' ? 'AI 点评' : '评分'}进度 ${prog.pct}%`}>
+                          <svg viewBox="0 0 52 52" aria-hidden="true">
+                            <circle className="tp-track" cx="26" cy="26" r="20" />
+                            <circle
+                              className="tp-bar" cx="26" cy="26" r="20"
+                              strokeDasharray={2 * Math.PI * 20}
+                              strokeDashoffset={2 * Math.PI * 20 * (1 - prog.pct / 100)}
+                            />
+                          </svg>
+                          <span className="tp-text">{prog.pct}<small>%</small></span>
+                        </div>
+                      )}
+                      {singleReviewing && !prog && (
+                        <div className="thumb-progress is-waiting" data-kind="review" aria-label="AI 点评中">
+                          <svg viewBox="0 0 52 52" aria-hidden="true">
+                            <circle className="tp-track" cx="26" cy="26" r="20" />
+                            <circle className="tp-spin" cx="26" cy="26" r="20" />
+                          </svg>
+                          <span className="tp-text tp-ai">AI</span>
+                        </div>
+                      )}
                       <button
                         className={`fav-btn${p.favorite ? ' is-fav' : ''}`}
                         title={p.favorite ? '取消收藏' : '收藏'}
@@ -844,8 +1621,17 @@ export default function App() {
                           onClick={(e) => { e.stopPropagation(); expandStack(p.group_id!) }}
                         >☰ {stack.length} 张相似{isOpen ? ' ▴' : ' ▾'}</button>
                       )}
-                      <span className="photo-score">{p.total != null ? Math.round(p.total) : '—'}</span>
-                      <span className="photo-status" data-state={working ? 'working' : p.total != null ? 'done' : 'pending'}>
+                      <span className="photo-score">
+                        {p.total != null ? (
+                          <>
+                            <span className="photo-stars" data-star={scoreToStar(p.total)}>
+                              {starText(scoreToStar(p.total))}
+                            </span>
+                            <span className="photo-score-num">{Math.round(p.total)}</span>
+                          </>
+                        ) : '—'}
+                      </span>
+                      <span className="photo-status" data-state={working ? 'working' : (p.total != null || locallyDone.has(p.id)) ? 'done' : 'pending'}>
                         {status}
                       </span>
                     </div>
@@ -879,6 +1665,7 @@ export default function App() {
                               }}
                             >
                               <img src={m.thumb_url} alt={m.name} loading="lazy" />
+                              {selected.has(m.id) && <i className="stack-item-check">✓</i>}
                               <span>{m.total != null ? Math.round(m.total) : '—'}</span>
                             </button>
                           ))}
@@ -924,90 +1711,93 @@ export default function App() {
                     >移动</button>
                   </div>
                 </div>
+                  <div className="export-field">
+                    <span className="field-label">选取范围</span>
+                    <div className="export-mode">
+                      <button
+                        className="chip" aria-pressed={exportMode === 'filter'}
+                        onClick={() => setExportMode('filter')}
+                      >按筛选条件</button>
+                      <button
+                        className="chip" aria-pressed={exportMode === 'selected'}
+                        disabled={selected.size === 0}
+                        onClick={() => setExportMode('selected')}
+                      >按勾选照片 ({selected.size})</button>
+                    </div>
+                  </div>
+                </div>
+
+              <div className="export-card-row">
                 <div className="export-field">
-                  <span className="field-label">选取范围</span>
-                  <div className="export-mode">
-                    <button
-                      className="chip" aria-pressed={exportMode === 'threshold'}
-                      onClick={() => setExportMode('threshold')}
-                    >按分数阈值</button>
-                    <button
-                      className="chip" aria-pressed={exportMode === 'selected'}
-                      disabled={selected.size === 0}
-                      onClick={() => setExportMode('selected')}
-                    >按勾选照片 ({selected.size})</button>
+                  <span className="field-label">目标目录</span>
+                  <div className="target-row">
+                    <input
+                      id="dst-export" className="path-input" value={effectiveTarget}
+                      onChange={(e) => setCfg((c) => c ? { ...c, target_dir: e.target.value } : c)}
+                    />
+                    <button className="btn btn-sm" onClick={async () => {
+                      const p = await pickFolder()
+                      if (p) setCfg((c) => c ? { ...c, target_dir: p } : c)
+                      else notify('未能打开目录选择窗口', 'error')
+                    }}>浏览</button>
                   </div>
                 </div>
               </div>
 
-              {exportMode === 'threshold' ? (
-                <div className="export-card-row">
-                  <div className="export-field">
-                    <span className="field-label">入选阈值</span>
-                    <div className="threshold-row">
-                      <input
-                        type="range" min={0} max={100} value={threshold}
-                        onChange={(e) => setThreshold(Number(e.target.value))}
-                        style={{ width: 200 }}
-                      />
-                      <span className="progress-txt">{threshold} 分</span>
-                    </div>
-                  </div>
-                  <div className="export-field">
-                    <span className="field-label">目标目录</span>
-                    <div className="target-row">
-                      <input
-                        id="dst-export" className="path-input" value={effectiveTarget}
-                        onChange={(e) => setCfg((c) => c ? { ...c, target_dir: e.target.value } : c)}
-                      />
-                      <button className="btn btn-sm" onClick={async () => {
-                        const p = await pickFolder()
-                        if (p) setCfg((c) => c ? { ...c, target_dir: p } : c)
-                        else notify('未能打开目录选择窗口', 'error')
-                      }}>浏览</button>
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                <div className="export-card-row">
-                  <div className="export-field">
-                    <span className="field-label">目标目录</span>
-                    <div className="target-row">
-                      <input
-                        id="dst-export" className="path-input" value={effectiveTarget}
-                        onChange={(e) => setCfg((c) => c ? { ...c, target_dir: e.target.value } : c)}
-                      />
-                      <button className="btn btn-sm" onClick={async () => {
-                        const p = await pickFolder()
-                        if (p) setCfg((c) => c ? { ...c, target_dir: p } : c)
-                        else notify('未能打开目录选择窗口', 'error')
-                      }}>浏览</button>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* RAW 底片：按文件名匹配导出 */}
+              {/* 目录层级：默认平铺导出，照片直接落在目标目录根下 */}
               <div className="export-card-row">
+                <label className="check-opt">
+                  <input
+                    type="checkbox"
+                    checked={preserveStructure}
+                    onChange={(e) => setPreserveStructure(e.target.checked)}
+                  />
+                  <span>保留源目录层级 <em>如 P0/DSC_1111.JPG；不勾选则所有照片平铺在目标目录</em></span>
+                </label>
+              </div>
+
+              {/* RAW 底片：照片与底片一起导出，但分别落到不同目录 */}
+              <div className="export-card-row raw-export-row">
                 <div className="export-field" style={{ flex: 1 }}>
-                  <span className="field-label">RAW 底片目录（可选）</span>
+                  <span className="field-label">RAW 底片来源目录（可选）</span>
                   <div className="target-row">
                     <input
                       className="path-input" value={rawSourceDir}
-                      placeholder="D:\NIKON\NEF —— 按主文件名匹配，如 DSC_0001.JPG → DSC_0001.NEF"
-                      onChange={(e) => setRawSourceDir(e.target.value)}
+                      placeholder="默认与扫描路径一致 —— 按主文件名匹配，如 DSC_0001.JPG → DSC_0001.NEF"
+                      onChange={(e) => { rawSourceTouched.current = true; setRawSourceDir(e.target.value) }}
                     />
                     <button className="btn btn-sm" onClick={async () => {
                       const p = await pickFolder()
-                      if (p) setRawSourceDir(p)
+                      if (p) { rawSourceTouched.current = true; setRawSourceDir(p) }
                       else notify('未能打开目录选择窗口', 'error')
                     }}>浏览</button>
                     {rawSourceDir && (
-                      <button className="btn btn-sm btn-quiet" onClick={() => setRawSourceDir('')}>清除</button>
+                      <button className="btn btn-sm btn-quiet" onClick={() => { rawSourceTouched.current = true; setRawSourceDir('') }}>清除</button>
                     )}
                   </div>
-                  <div className="export-hint">留空不导出底片；底片始终复制（不会移入回收站），也不写 XMP。</div>
                 </div>
+                <div className="export-field" style={{ flex: 1 }}>
+                  <span className="field-label">底片目标目录</span>
+                  <div className="target-row">
+                    <input
+                      className="path-input" value={rawTargetDir}
+                      placeholder={`留空则导出到照片目录的 RAW 子目录（${effectiveTarget || '未设置'}\\RAW）`}
+                      onChange={(e) => setRawTargetDir(e.target.value)}
+                      disabled={!rawSourceDir}
+                    />
+                    <button className="btn btn-sm" disabled={!rawSourceDir} onClick={async () => {
+                      const p = await pickFolder()
+                      if (p) setRawTargetDir(p)
+                      else notify('未能打开目录选择窗口', 'error')
+                    }}>浏览</button>
+                    {rawTargetDir && (
+                      <button className="btn btn-sm btn-quiet" onClick={() => setRawTargetDir('')}>清除</button>
+                    )}
+                  </div>
+                </div>
+              </div>
+              <div className="export-hint" style={{ marginTop: -8, marginBottom: 14 }}>
+                设置来源目录后，<b>照片与同名 RAW 底片会在同一次导出中一起生成</b>，但分别进入照片目标目录与底片目标目录；底片始终复制（不会移入回收站），也不写 XMP。
               </div>
 
               {/* 附带文件：XMP sidecar 与 report 由用户勾选 */}
@@ -1032,12 +1822,82 @@ export default function App() {
 
               <div className="export-card-foot">
                 <p className="hint" style={{ margin: 0, flex: 1 }}>
-                  {exportMode === 'threshold'
-                    ? `导出${scopeLabel}中达到 ${threshold} 分的照片；连拍组默认只导出组内最优的一张。`
-                    : `只导出已勾选的 ${selected.size} 张（不受分数阈值和连拍组去重限制，人工排除的除外）。`}
+                  {exportMode === 'filter'
+                    ? `导出${scopeLabel}列表中符合当前筛选条件的照片${filterDesc ? `（${filterDesc}）` : ''}；与列表所见一致，连拍组只导出组内最优的一张。`
+                    : `只导出已勾选的 ${selected.size} 张（不受筛选条件与连拍组去重限制，人工排除的除外）。`}
                 </p>
                 <button className="btn btn-primary" onClick={openExport}>
                   预览导出清单
+                </button>
+              </div>
+            </div>
+          </section>
+
+          {/* --- 05 物理删除 --- */}
+          <section className="section" id="delete">
+            <div className="sec-head">
+              <span className="sec-kicker danger">05</span>
+              <h2 className="sec-title">物理删除</h2>
+              <span className="sec-note">不可逆 · 不进回收站</span>
+            </div>
+            <div className="export-card delete-card">
+              <div className="warn-strip" style={{ margin: 0 }}>
+                <span>⚠</span>
+                <div><b>此操作永久删除磁盘文件，不进回收站，无法恢复。</b>范围与导出一致：按当前筛选条件或按勾选照片。请务必先「预览删除清单」核对。</div>
+              </div>
+              <div className="export-card-row">
+                <div className="export-field">
+                  <span className="field-label">删除范围（同上）</span>
+                  <div className="export-mode">
+                    <button
+                      className="chip" aria-pressed={exportMode === 'filter'}
+                      onClick={() => setExportMode('filter')}
+                    >按筛选条件</button>
+                    <button
+                      className="chip" aria-pressed={exportMode === 'selected'}
+                      disabled={selected.size === 0}
+                      onClick={() => setExportMode('selected')}
+                    >按勾选照片 ({selected.size})</button>
+                  </div>
+                </div>
+                <div className="export-field">
+                  <label className="check-opt">
+                    <input type="checkbox" checked={deleteRaw} onChange={(e) => setDeleteRaw(e.target.checked)} />
+                    <span>同时删除 RAW 底片 <em>按主文件名在下方目录匹配</em></span>
+                  </label>
+                </div>
+              </div>
+              {deleteRaw && (
+                <div className="export-card-row">
+                  <div className="export-field" style={{ flex: 1 }}>
+                    <span className="field-label">RAW 底片目录（必填）</span>
+                    <div className="target-row">
+                      <input
+                        className="path-input" value={deleteRawDir}
+                        placeholder="默认与扫描路径一致 —— 只删除此目录内与主文件名匹配的底片"
+                        onChange={(e) => { deleteRawDirTouched.current = true; setDeleteRawDir(e.target.value) }}
+                      />
+                      <button className="btn btn-sm" onClick={async () => {
+                        const p = await pickFolder()
+                        if (p) { deleteRawDirTouched.current = true; setDeleteRawDir(p) }
+                        else notify('未能打开目录选择窗口', 'error')
+                      }}>浏览</button>
+                      {deleteRawDir && (
+                        <button className="btn btn-sm btn-quiet" onClick={() => { deleteRawDirTouched.current = true; setDeleteRawDir('') }}>清除</button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+              <div className="export-card-foot">
+                <p className="hint" style={{ margin: 0, flex: 1 }}>
+                  {exportMode === 'filter'
+                    ? `将删除${scopeLabel}列表中符合当前筛选条件的照片${filterDesc ? `（${filterDesc}）` : ''}。`
+                    : `将删除已勾选的 ${selected.size} 张照片。`}
+                  {deleteRaw ? ' 底片仅在填了目录且按文件名匹配到时一并删除。' : ''}
+                </p>
+                <button className="btn btn-danger" onClick={openDelete} disabled={busy}>
+                  预览删除清单
                 </button>
               </div>
             </div>
@@ -1069,43 +1929,59 @@ export default function App() {
                     className="btn btn-sm btn-primary"
                     disabled={busy || reviewing?.photoId === detail.id}
                     onClick={() => cfg?.llm_has_key ? reviewOne(detail.id) : setShowLlm(true)}
-                    title={cfg?.llm_has_key ? '用大模型点评当前这张照片' : '未配置 Key，点击前往设置'}
+                    title={cfg?.llm_has_key ? '用大模型点评并按当前权重更新四维评分与总分' : '未配置 Key，点击前往设置'}
                   >
                     {reviewing?.photoId === detail.id
-                      ? '点评中…'
+                      ? `点评中 ${thumbProgress[detail.id]?.pct ?? 0}%`
                       : detail.llm_review ? '重新 AI 点评' : 'AI 点评'}
                   </button>
                 </div>
               </div>
 
               {/* 单张点评进度：阶段文案 + 实时耗时（单张任务没有可用的百分比） */}
-              {reviewing?.photoId === detail.id && (
+              {reviewing?.photoId === detail.id && (() => {
+                const pct = thumbProgress[detail.id]?.pct ?? 0
+                return (
                 <div className="review-progress">
-                  <div className="review-bar"><i /></div>
+                  <div className="review-bar"><i style={{ width: `${pct}%` }} /></div>
                   <div className="review-txt">
                     <span className="review-stage">
                       {job.stage === 'llm'
                         ? (elapsed < 3 ? '正在上传图片…' : '模型正在分析这张照片…')
                         : '准备中…'}
                     </span>
+                    <span className="review-pct">{pct}%</span>
                     <span className="review-elapsed">已等待 {elapsed}s</span>
                   </div>
                   <div className="review-note">
                     大模型单张通常需要 10~50 秒，期间可继续浏览其它照片。
                   </div>
                 </div>
-              )}
+                )
+              })()}
 
               <div className="insp-section">
                 <div className="insp-label">总分</div>
                 <div className="total-score">
                   <span className="total-num">{detail.total != null ? Math.round(detail.total) : '—'}</span>
                   <span className="total-den">/ 100</span>
-                  {detail.category && (
-                    <span className="badge badge-accent" style={{ marginLeft: 'auto' }}>
-                      {cfg?.categories[detail.category] || detail.category}
+                  {detail.total != null && (
+                    <span className="total-stars" data-star={scoreToStar(detail.total)}>
+                      {starText(scoreToStar(detail.total))}
                     </span>
                   )}
+                  <span style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
+                    {detail.score_source === 'llm_blend' && (
+                      <span className="badge badge-accent" title="总分与四维已按大模型/本地权重融合">
+                        AI 参与评分
+                      </span>
+                    )}
+                    {detail.category && (
+                      <span className="badge badge-accent">
+                        {cfg?.categories[detail.category] || detail.category}
+                      </span>
+                    )}
+                  </span>
                 </div>
               </div>
 
@@ -1214,6 +2090,35 @@ export default function App() {
                     ))}
                   </select>
                 </div>
+                <div className="override-row star-override" style={{ marginTop: 8 }}>
+                  <span className="insp-sub">星级</span>
+                  <span className="star-picker" role="group" aria-label="覆写星级">
+                    {[1, 2, 3, 4, 5].map((n) => (
+                      <button
+                        key={n}
+                        className={`star-pick-btn${n <= scoreToStar(detail.total) ? ' is-on' : ''}`}
+                        title={`覆写为 ${n} 星（${starToScore(n)} 分）`}
+                        aria-label={`${n} 星`}
+                        onClick={async () => {
+                          try {
+                            const v = starToScore(n)
+                            await api.setOverride({
+                              photo_id: detail.id, decision: detail.decision || 'unset',
+                              category: detail.category || undefined, total_score: v,
+                            })
+                            notify(`已覆写为 ${n} 星（${v} 分）`)
+                            reloadDetail()
+                          } catch (e) { notify(String(e), 'error') }
+                        }}
+                      >★</button>
+                    ))}
+                  </span>
+                  <span className="insp-sub" style={{ flex: 1 }}>
+                    {detail.total != null
+                      ? `当前 ${scoreToStar(detail.total)} 星（${Math.round(detail.total)} 分）`
+                      : '未评分'}
+                  </span>
+                </div>
                 <div className="override-row" style={{ marginTop: 8 }}>
                   <input
                     className="path-input" type="number" min={0} max={100}
@@ -1291,7 +2196,8 @@ export default function App() {
               <p className="hint">
                 目标 <strong>{plan.target_dir}</strong> · 方式 <strong>{plan.mode === 'move' ? '移动（原图入回收站）' : '复制'}</strong>
                 {' '}· 共 <strong>{plan.count}</strong> 张 · {plan.total_size_mb} MB
-                {plan.raw_count > 0 && <> · 匹配 <strong>{plan.raw_count}</strong> 张 RAW 底片</>}
+                {' '}· 目录结构 <strong>{preserveStructure ? '保留源目录层级' : '平铺（直接落在目标目录）'}</strong>
+                {plan.raw_count > 0 && <> · 底片 <strong>{plan.raw_count}</strong> 张 → <strong>{plan.raw_target_dir}</strong>（与照片分开）</>}
                 {' '}· XMP {writeSidecar ? '导出' : '不导出'} · 报告 {writeReports ? '导出' : '不导出'}
               </p>
               {rawSourceDir && plan.raw_missing.length > 0 && (
@@ -1311,7 +2217,12 @@ export default function App() {
                 <tbody>
                   {plan.items.slice(0, 60).map((it) => (
                     <tr key={it.photo_id}>
-                      <td>{it.rel_path}</td>
+                      <td>
+                        {it.dst_rel || it.rel_path}
+                        {it.dst_rel && it.dst_rel !== it.rel_path && (
+                          <span className="raw-tag" style={{ marginLeft: 6 }}>来自 {it.rel_path}</span>
+                        )}
+                      </td>
                       <td>{cfg?.categories[it.category || ''] || it.category || '—'}</td>
                       <td className="num">{Math.round(it.total)}</td>
                     </tr>
@@ -1335,6 +2246,86 @@ export default function App() {
               <button className="btn" onClick={() => setShowExport(false)}>取消</button>
               <button className="btn btn-primary" onClick={doExport} disabled={busy || plan.count === 0}>
                 执行导出（{plan.count} 张）
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ============ 物理删除确认弹窗 ============ */}
+      {showDelete && deletePlan && (
+        <div className="modal-backdrop" onClick={() => setShowDelete(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <span className="modal-title">确认物理删除</span>
+              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowDelete(false)}>✕</button>
+            </div>
+            <div className="modal-body">
+              <div className="warn-strip" style={{ marginTop: 0 }}>
+                <span>⚠</span>
+                <div><b>即将永久删除 {deletePlan.count} 张照片{deletePlan.raw_count > 0 ? ` 和 ${deletePlan.raw_count} 张 RAW 底片` : ''}（{deletePlan.total_size_mb} MB）。</b>不进回收站，无法恢复。</div>
+              </div>
+              {deletePlan.raw_missing.length > 0 && (
+                <div className="warn-strip" style={{ marginTop: 0 }}>
+                  <span>⚠</span>
+                  <div>{deletePlan.raw_missing.length} 张照片未匹配到底片，将只删除照片。</div>
+                </div>
+              )}
+              <table className="table">
+                <thead><tr><th>文件</th><th>类型</th><th style={{ textAlign: 'right' }}>大小</th></tr></thead>
+                <tbody>
+                  {deletePlan.items.slice(0, 60).map((it) => (
+                    <tr key={`p-${it.photo_id}`}>
+                      <td>{it.rel_path}</td><td>照片</td>
+                      <td className="num">{(it.size / 1024 / 1024).toFixed(2)} MB</td>
+                    </tr>
+                  ))}
+                  {deletePlan.raw_items.slice(0, 60).map((it) => (
+                    <tr key={`r-${it.photo_id}`} className="raw-row">
+                      <td>{it.rel_path} <span className="raw-tag">RAW 底片</span></td>
+                      <td>底片</td><td className="num">{(it.size / 1024 / 1024).toFixed(2)} MB</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {deletePlan.count > 60 && (
+                <div style={{ marginTop: 12, fontSize: 12, color: 'var(--text-3)' }}>
+                  其余 {deletePlan.count - 60} 张省略
+                </div>
+              )}
+            </div>
+            <div className="modal-foot">
+              <button className="btn" onClick={() => setShowDelete(false)}>取消</button>
+              <button className="btn btn-danger" onClick={doDelete} disabled={busy || deletePlan.count === 0}>
+                永久删除（{deletePlan.count} 张）
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ============ 批量 AI 点评确认弹窗 ============ */}
+      {showBatchReview && (
+        <div className="modal-backdrop" onClick={() => setShowBatchReview(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <span className="modal-title">一键 AI 点评</span>
+              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowBatchReview(false)}>✕</button>
+            </div>
+            <div className="modal-body">
+              <div className="warn-strip">
+                即将对 <b>{batchReviewCount} 张</b>照片调用大模型点评
+                （{batchReviewPending === 'selected' ? '按勾选照片' : '按当前筛选结果'}）。
+                已点评过的照片会命中缓存，<b>不会重复计费</b>；点评结果会按当前权重融合进四维评分与总分。
+              </div>
+              <p className="hint" style={{ marginTop: 12 }}>
+                点评在后台进行，顶部进度条会显示实时进度，完成后列表自动刷新。可以中途点「中止」。
+              </p>
+            </div>
+            <div className="modal-foot">
+              <button className="btn" onClick={() => setShowBatchReview(false)}>取消</button>
+              <button className="btn btn-primary" onClick={doBatchReview} disabled={busy || batchReviewCount === 0}>
+                开始点评（{batchReviewCount} 张）
               </button>
             </div>
           </div>
@@ -1380,6 +2371,129 @@ export default function App() {
                   onChange={(e) => setCfg((c) => c ? { ...c, llm_model: e.target.value } : c)}
                 />
               </div>
+              <div style={{ marginBottom: 18 }}>
+                <div className="insp-sub">
+                  AI 评分权重与本地模型权重已移到顶部「评分模式」按钮中统一设置。
+                </div>
+              </div>
+              {/* ---- 本地评分增强：主体构图 / 睁眼度 / U²-Net / pyiqa ---- */}
+              <div style={{ marginBottom: 18, padding: 12, border: '1px solid var(--border, #ddd)', borderRadius: 8 }}>
+                <div className="field-label" style={{ marginBottom: 8 }}>本地评分增强</div>
+                <label className="remember-key" style={{ marginBottom: 8 }}>
+                  <input type="checkbox" checked={cfg.use_subject_detection}
+                    onChange={(e) => setCfg((c) => c ? { ...c, use_subject_detection: e.target.checked } : c)} />
+                  <span>人像构图 + 闭眼检测（YuNet，零新增依赖，默认开）</span>
+                </label>
+                <label className="remember-key" style={{ marginBottom: 8 }}>
+                  <input type="checkbox" checked={cfg.use_rembg}
+                    onChange={(e) => setCfg((c) => c ? { ...c, use_rembg: e.target.checked } : c)} />
+                  <span>U²-Net 主体分割（{cfg.rembg_status?.available ? '已就绪' : '打包版未含，源码环境可用'}）</span>
+                </label>
+                {/* ---- 本地模型自主下载：列表 + 勾选启用 ---- */}
+                <div className="local-model-box">
+                  <div className="local-model-head">
+                    <span className="field-label" style={{ margin: 0 }}>本地画质模型</span>
+                    <span className={`local-model-badge ${localModels?.models.some((m) => m.active) ? 'on' : ''}`}>
+                      {(() => {
+                        const on = (localModels?.models || []).filter((m) => m.active)
+                        if (!on.length) return '未启用'
+                        // 多个模型同时启用时显示数量（权重在「评分模式」里调）
+                        return on.length === 1 ? on[0].name : `${on.length} 个模型 · 融合`
+                      })()}
+                    </span>
+                  </div>
+                  <div className="local-model-list">
+                    {(localModels?.models || []).map((m) => {
+                      const busy = localModels?.job.running && localModels.job.model_id === m.id
+                      return (
+                        <div key={m.id} className={`local-model-item ${m.active ? 'is-active' : ''}`}>
+                          <label className="local-model-row">
+                            <input type="checkbox"
+                              checked={m.active}
+                              disabled={!m.installed || !!localModels?.job.running}
+                              onChange={async (e) => {
+                                const want = e.target.checked
+                                try {
+                                  await api.activateLocalModel(m.id, want)
+                                  const r = await api.localModels()
+                                  setLocalModels(r)
+                                  setCfg((c) => c ? {
+                                    ...c,
+                                    use_pyiqa: r.active_metrics.length > 0,
+                                    pyiqa_metric: r.active_metrics[0] || c.pyiqa_metric,
+                                  } : c)
+                                  // 提示语要说清楚「这个模型」停用了，而不是笼统地说
+                                  // 整个本地画质模型停用了 —— 多个模型可同时启用，
+                                  // 取消其中一个并不影响其余的。
+                                  const others = r.active_metrics.length
+                                  notify(want
+                                    ? `已启用 ${m.name}${others > 1 ? `（共 ${others} 个模型，按权重融合）` : ''}`
+                                    : others > 0
+                                      ? `已停用 ${m.name}，其余模型仍启用`
+                                      : `已停用 ${m.name}，本地画质模型已全部关闭`)
+                                } catch (err) { notify(String(err), 'error') }
+                              }} />
+                            <span className="local-model-name">{m.name}</span>
+                            <span className="local-model-size">约 {m.size_mb}MB</span>
+                            <span className={`local-model-state ${m.installed ? 'ready' : ''}`}>
+                              {m.active ? '使用中' : m.installed ? '已下载' : '未下载'}
+                            </span>
+                          </label>
+                          <div className="local-model-desc">{m.desc}</div>
+                          {!m.installed && !busy && (
+                            <button className="btn local-model-download"
+                              disabled={!!localModels?.job.running}
+                              onClick={async () => {
+                                try {
+                                  await api.localModels() // 刷新以清除旧错误
+                                  await api.clearLocalModelError()
+                                  await api.installLocalModel(m.id)
+                                  const r = await api.localModels()
+                                  setLocalModels(r)
+                                  notify(`开始下载 ${m.name}，可在此查看进度…`)
+                                } catch (err) { notify(String(err), 'error') }
+                              }}>
+                              下载{m.name.includes('CLIP') ? '（较大）' : ''}并自动启用
+                            </button>
+                          )}
+                          {busy && (
+                            <div className="local-model-progress">
+                              <div className="local-model-progress-top">
+                                <span>{localModels?.job.stage}</span>
+                                <b>{localModels?.job.pct}%</b>
+                              </div>
+                              <div className="local-model-track"><i style={{ width: `${localModels?.job.pct}%` }} /></div>
+                              <div className="local-model-detail">{localModels?.job.detail}</div>
+                              <button className="btn local-model-cancel" onClick={async () => {
+                                try { await api.cancelLocalModel() } catch (err) { notify(String(err), 'error') }
+                              }}>取消下载</button>
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })}
+                    {!localModels?.models.length && <div className="insp-sub">加载中…</div>}
+                  </div>
+
+                  {localModels?.job.error && !localModels.job.running && (
+                    <div className="local-model-error">
+                      <span>上次下载失败：{localModels.job.error}</span>
+                      <button className="local-model-error-dismiss" onClick={async () => {
+                        try {
+                          await api.clearLocalModelError()
+                          setLocalModels(await api.localModels())
+                        } catch (err) { notify(String(err), 'error') }
+                      }}>知道了</button>
+                    </div>
+                  )}
+
+                  <div className="insp-sub" style={{ marginTop: 6 }}>
+                    首次下载约 200MB 运行环境 + 模型权重，永久保存在本机；下载完成后自动启用。
+                    <b>可同时勾选多个模型</b>，默认等权取平均；各模型权重可在「评分模式」里调整。
+                    某个模型失败不影响其余，与本地画质算子融合后参与评分。
+                  </div>
+                </div>
+              </div>
               <div>
                 <label className="field-label">API Key</label>
                 <input
@@ -1407,10 +2521,119 @@ export default function App() {
                   await api.setConfig({
                     llm_base_url: cfg.llm_base_url, llm_model: cfg.llm_model,
                     llm_api_key: (cfg as any).llm_api_key, use_llm: cfg.use_llm,
+                    use_subject_detection: cfg.use_subject_detection,
+                    use_rembg: cfg.use_rembg,
+                    use_pyiqa: cfg.use_pyiqa,
+                    pyiqa_metric: cfg.pyiqa_metric,
                     remember_key: rememberKey,
                   })
                   notify(rememberKey ? '已保存，Key 将在本机保留' : '已保存')
                   setShowLlm(false)
+                } catch (e) { notify(String(e), 'error') }
+              }}>保存</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ============ 评分模式弹窗 ============ */}
+      {showScoring && cfg && (
+        <div className="modal-backdrop" onClick={() => setShowScoring(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <span className="modal-title">评分模式</span>
+              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowScoring(false)}>✕</button>
+            </div>
+            <div className="modal-body">
+              <div style={{ marginBottom: 22 }}>
+                <label className="field-label">评分基准</label>
+                <div className="score-mode-list">
+                  <label className={`score-mode-item ${(cfg.score_mode ?? 'absolute') === 'absolute' ? 'is-on' : ''}`}>
+                    <input type="radio" name="score-mode"
+                      checked={(cfg.score_mode ?? 'absolute') === 'absolute'}
+                      onChange={() => setCfg((c) => c ? { ...c, score_mode: 'absolute' } : c)} />
+                    <span className="score-mode-text">
+                      <b>绝对分（推荐）</b>
+                      <small>分数只由照片本身决定，新增照片或重新扫描都不会改变已有分数</small>
+                    </span>
+                  </label>
+                  <label className={`score-mode-item ${cfg.score_mode === 'percentile' ? 'is-on' : ''}`}>
+                    <input type="radio" name="score-mode"
+                      checked={cfg.score_mode === 'percentile'}
+                      onChange={() => setCfg((c) => c ? { ...c, score_mode: 'percentile' } : c)} />
+                    <span className="score-mode-text">
+                      <b>批次相对分</b>
+                      <small>按本批照片的相对排名打分，适合「挑最好的」；批次成员变化会让所有分数重排</small>
+                    </span>
+                  </label>
+                </div>
+              </div>
+
+              <div style={{ marginBottom: 22 }}>
+                <label className="field-label">AI 评分权重</label>
+                <div className="weight-slider-row">
+                  <input type="range" min={0} max={100} step={5}
+                    value={Math.round((cfg.llm_score_weight ?? 0.5) * 100)}
+                    onChange={(e) => setCfg((c) => c ? {
+                      ...c, llm_score_weight: Number(e.target.value) / 100,
+                    } : c)} />
+                  <span className="weight-slider-val">
+                    本地 {Math.round((1 - (cfg.llm_score_weight ?? 0.5)) * 100)}% · AI {Math.round((cfg.llm_score_weight ?? 0.5) * 100)}%
+                  </span>
+                </div>
+                <div className="insp-sub" style={{ marginTop: 6 }}>
+                  AI 点评后四维分数与总分按此权重融合；50/50 即取平均。
+                  调整后对已点评照片重新点评即可按新权重更新。
+                </div>
+              </div>
+
+              <div style={{ marginBottom: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <label className="field-label" style={{ margin: 0 }}>本地画质模型权重</label>
+                  <button className="btn btn-sm btn-quiet" onClick={() => setCfg((c) => c ? { ...c, model_weights: {} } : c)}>恢复等权</button>
+                </div>
+                <div className="insp-sub" style={{ margin: '6px 0 10px' }}>
+                  默认等权取平均。数值越大影响越大，只有已下载的模型参与评分；
+                  设置权重后所有模型统一加权融合，需点「重新评分」刷新历史分数。
+                </div>
+                {(() => {
+                  const models = (localModels?.models || []).filter((m) => m.installed)
+                  if (!models.length) return <div className="insp-sub">暂无已下载的本地画质模型，可在「大模型设置」中下载。</div>
+                  const weights = cfg.model_weights ?? {}
+                  const vals = models.map((m) => weights[m.metric] ?? 5)
+                  const sum = vals.reduce((a, b) => a + b, 0)
+                  return models.map((m, i) => (
+                    <div key={m.id} className="model-weight-row">
+                      <span className="model-weight-name">{m.name}</span>
+                      <input type="range" min={1} max={10} step={1}
+                        value={weights[m.metric] ?? 5}
+                        onChange={(e) => setCfg((c) => c ? {
+                          ...c,
+                          model_weights: { ...(c.model_weights || {}), [m.metric]: Number(e.target.value) },
+                        } : c)} />
+                      <span className="model-weight-val">{Math.round(vals[i] / sum * 100)}%</span>
+                    </div>
+                  ))
+                })()}
+              </div>
+            </div>
+            <div className="modal-foot">
+              <button className="btn" onClick={() => setShowScoring(false)}>取消</button>
+              <button className="btn btn-primary" onClick={async () => {
+                try {
+                  const weights: Record<string, number> = {}
+                  for (const m of (localModels?.models || []).filter((x) => x.installed)) {
+                    weights[m.metric] = cfg.model_weights?.[m.metric] ?? 5
+                  }
+                  await api.setConfig({
+                    score_mode: cfg.score_mode ?? 'absolute',
+                    llm_score_weight: cfg.llm_score_weight,
+                    model_weights: weights,
+                    remember_config: true,
+                  })
+                  notify('评分模式已保存')
+                  setShowScoring(false)
+                  api.getStatus().then(setStatus).catch(() => {})
                 } catch (e) { notify(String(e), 'error') }
               }}>保存</button>
             </div>
@@ -1482,6 +2705,13 @@ export default function App() {
             <button onClick={() => { setLightboxId(ctxMenu.photo.id); resetView(); setCtxMenu(null) }}>
               全屏预览原图 <span>ESC 退出 · ←→ 切换</span>
             </button>
+            <button onClick={() => {
+              const id = ctxMenu.photo.id
+              setCtxMenu(null)
+              api.revealFile(id).catch((e) => notify(String(e), 'error'))
+            }}>
+              打开文件所在位置 <span>在资源管理器中选中</span>
+            </button>
             <div className="ctx-sep" />
             <button onClick={() => { toggleSelect(ctxMenu.photo.id); setCtxMenu(null) }}>
               {selected.has(ctxMenu.photo.id) ? '取消勾选' : '加入勾选'}
@@ -1510,7 +2740,7 @@ export default function App() {
                 <div className="info-grid">
                   <div className="info-k">文件名</div><div className="info-v">{detail.rel_path.split(/[\\/]/).pop()}</div>
                   <div className="info-k">完整路径</div><div className="info-v info-path" title={detail.path}>{detail.path}</div>
-                  <div className="info-k">文件大小</div><div className="info-v">{formatSize(detail.exif.file_size)}</div>
+                  <div className="info-k">文件大小</div><div className="info-v">{formatSize(Number(detail.exif.file_size) || null)}</div>
                   <div className="info-k">像素尺寸</div><div className="info-v">{detail.width} × {detail.height}</div>
                   <div className="info-k">格式</div><div className="info-v">{detail.format?.toUpperCase() || '—'}</div>
                 </div>
@@ -1525,7 +2755,7 @@ export default function App() {
                     ['光圈', detail.exif.aperture != null ? `f/${detail.exif.aperture}` : null],
                     ['快门', detail.exif.shutter],
                     ['ISO', detail.exif.iso],
-                    ['曝光补偿', detail.exif.exposure_bias != null ? `${detail.exif.exposure_bias > 0 ? '+' : ''}${detail.exif.exposure_bias} EV` : null],
+                    ['曝光补偿', detail.exif.exposure_bias != null ? `${Number(detail.exif.exposure_bias) > 0 ? '+' : ''}${detail.exif.exposure_bias} EV` : null],
                     ['曝光模式', detail.exif.exposure_program],
                     ['测光模式', detail.exif.metering_mode],
                     ['白平衡', detail.exif.white_balance],
@@ -1551,13 +2781,46 @@ export default function App() {
       )}
 
       {/* ============ 全屏原图预览 ============ */}
-      {lightboxId != null && (
+      {lightboxId != null && (() => {
+        const lbPhoto = photos[lightboxIndex]
+        const lbStar = scoreToStar(lbPhoto?.total)
+        return (
         <div className="lightbox" onClick={() => setLightboxId(null)}>
           <div className="lightbox-bar" onClick={(e) => e.stopPropagation()}>
             <span className="lightbox-title">
-              {photos[lightboxIndex]?.name || `#${lightboxId}`}
+              {lbPhoto?.name || `#${lightboxId}`}
               <span className="lightbox-count">{lightboxIndex + 1} / {photos.length}</span>
             </span>
+            {/* 可点击星级覆写 + 收藏 + 删除，直接放在顶部，与照片主体分离不遮挡 */}
+            <div className="lightbox-edit-tools">
+              <span className="lb-star-group" title="点击星级覆写分数">
+                {[1, 2, 3, 4, 5].map((n) => (
+                  <button
+                    key={n}
+                    className={`lb-star-btn${n <= lbStar ? ' is-on' : ''}`}
+                    disabled={!lbPhoto}
+                    onClick={() => lbPhoto && setLightboxStar(lbPhoto, n)}
+                    title={`覆写为 ${n} 星（${starToScore(n)} 分）`}
+                  >★</button>
+                ))}
+              </span>
+              {lbPhoto?.total != null && (
+                <span className="lightbox-score-num" title="当前分数">{Math.round(lbPhoto.total)}</span>
+              )}
+              <span className="lb-tool-sep" />
+              <button
+                className={`lb-tool${lbPhoto?.favorite ? ' is-fav' : ''}`}
+                disabled={!lbPhoto}
+                onClick={() => lbPhoto && toggleFavorite(lbPhoto)}
+                title={lbPhoto?.favorite ? '取消收藏' : '收藏这张'}
+              >{lbPhoto?.favorite ? '★ 已收藏' : '☆ 收藏'}</button>
+              <button
+                className="lb-tool lb-delete"
+                disabled={!lbPhoto}
+                onClick={() => lbPhoto && deleteOne(lbPhoto)}
+                title="永久删除这张照片（不进回收站）"
+              >删除</button>
+            </div>
             <div className="lightbox-actions">
               <button onClick={() => zoomAt(1 / 1.2)} title="缩小">−</button>
               <span className="lightbox-zoom">{Math.round(lightboxZoom * 100)}%</span>
@@ -1594,10 +2857,11 @@ export default function App() {
             <button className="lightbox-nav next" onClick={() => stepLightbox(1)} disabled={photos.length < 2} title="下一张 →">›</button>
           </div>
           <div className="lightbox-hint" onClick={(e) => e.stopPropagation()}>
-            滚轮缩放 · 放大后按住拖动 · 双击还原 · ESC 关闭 · ← → 切换
+            滚轮缩放 · 放大后拖动 · 双击还原 · ESC 关闭 · ← → 切换
           </div>
         </div>
-      )}
+        )
+      })()}
 
       {toast && <div className="toast" data-kind={toast.kind}>{toast.text}</div>}
     </div>

@@ -92,6 +92,39 @@ def test_noise_detects_noise() -> None:
     assert n_noisy < 0.75
 
 
+def test_smooth_portrait_not_flagged_as_noisy() -> None:
+    """平滑人像（纹理少但无噪声）不得被误判为噪声偏重。
+
+    历史 bug：旧实现用整体活动度 detail_factor 惩罚低纹理图，把干净人像
+    的噪声分砍到 0.25；且加噪后活动度上升反而让分数升高（逻辑颠倒）。
+    """
+    import cv2
+
+    rng = np.random.default_rng(7)
+    # 大面积柔和肤色 + 虚化背景：平滑但几乎没有噪声
+    portrait = np.full((600, 600), 150, np.uint8)
+    cv2.ellipse(portrait, (300, 260), (90, 120), 0, 0, 360, 180, -1)
+    cv2.ellipse(portrait, (300, 230), (95, 60), 0, 0, 360, 90, -1)
+    portrait = cv2.GaussianBlur(portrait, (0, 0), 3)
+
+    clean = compute_noise(portrait)
+    noisy = compute_noise(
+        np.clip(portrait.astype(np.int16) + rng.normal(0, 8, portrait.shape), 0, 255).astype(np.uint8)
+    )
+    assert clean >= 0.85, f"干净平滑人像噪声分应很高，实际 {clean}"
+    assert noisy < clean, f"加噪后噪声分应下降：{noisy} 应 < {clean}"
+
+
+def test_noise_suggestion_does_not_guess_iso() -> None:
+    """降噪建议只描述批内相对位置，不臆测高 ISO / 暗光成因。"""
+    metrics = analyze_image(make_scene())
+    suggestions = template_suggestions(metrics, sharpness_percentile=0.9, noise_percentile=0.1)
+    noise_sugs = [s for s in suggestions if s.param == "降噪"]
+    assert noise_sugs, "批内后 10% 应给出降噪建议"
+    for s in noise_sugs:
+        assert "高 ISO" not in s.reason and "暗光" not in s.reason
+
+
 def test_white_balance_detects_color_cast() -> None:
     """偏色图的色偏分必须低于中性图。"""
     neutral = make_scene()

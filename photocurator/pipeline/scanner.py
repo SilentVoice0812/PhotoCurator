@@ -78,6 +78,10 @@ META_VERSION = 3  # v3: 无 scipy 的 pHash + 缩略图优先生成
 THUMB_EDGE = 640
 #: 送入模型的中间图长边（比缩略图大，供模型层使用）
 PREVIEW_EDGE = 1600
+#: 全屏预览 JPEG 质量：保持原始分辨率（不缩放），放大看细节才清晰
+PREVIEW_JPEG_QUALITY = 92
+#: 全屏预览缓存文件名后缀：v2 = 原始分辨率 + 高质量，与旧 1600 长边缓存隔离
+PREVIEW_CACHE_SUFFIX = "_hq"
 
 # 可选依赖探测
 try:  # pragma: no cover - 取决于运行环境
@@ -281,6 +285,48 @@ def _decode_shutter_count(makernote: object) -> int | None:
     return None
 
 
+#: EXIF Make 的常见写法 → 展示用品牌名。只显示型号，不显示冗长的厂商全称。
+_CAMERA_BRANDS: tuple[tuple[str, str], ...] = (
+    ("NIKON CORPORATION", "Nikon"),
+    ("OLYMPUS IMAGING CORP.", "Olympus"),
+    ("FUJIFILM", "Fujifilm"),
+    ("Canon", "Canon"),
+    ("NIKON", "Nikon"),
+    ("SONY", "Sony"),
+    ("OLYMPUS", "Olympus"),
+    ("Panasonic", "Panasonic"),
+    ("LEICA", "Leica"),
+    ("Apple", "Apple"),
+    ("DJI", "DJI"),
+)
+
+
+def clean_camera_model(value: object, make: object = None) -> str | None:
+    """把相机字段收敛为简洁型号，如 ``Nikon Z50_2``。
+
+    EXIF 常把 Make 写成 ``NIKON CORPORATION``、Model 写成 ``NIKON Z50_2``，
+    直接拼接会出现「NIKON CORPORATION NIKON Z50_2」这种冗余展示。这里只保留
+    一次品牌名（转为常见大小写），后面跟型号后缀；无法识别品牌时原样返回。
+    """
+    text = " ".join(str(value or "").split())
+    if not text:
+        # 没有 Model 时才退回 Make，同样去掉冗长全称
+        text = " ".join(str(make or "").split())
+        if not text:
+            return None
+    lower = text.casefold()
+    for prefix, brand in sorted(_CAMERA_BRANDS, key=lambda kv: len(kv[0]), reverse=True):
+        if not lower.startswith(prefix.casefold()):
+            continue
+        rest = text[len(prefix):].strip()
+        # ``NIKON CORPORATION NIKON Z50_2``：去掉全称后仍重复品牌，继续去掉
+        first = prefix.split()[0]
+        if rest.casefold().startswith(first.casefold()):
+            rest = rest[len(first):].strip()
+        return f"{brand} {rest}".strip() if rest else brand
+    return text
+
+
 def extract_exif(path: Path, img: Image.Image | None = None) -> dict[str, object]:
     """提取 EXIF 关键字段（拍摄时间、相机、ISO、光圈、快门、焦距及详细参数）。"""
     info: dict[str, object] = {}
@@ -347,8 +393,9 @@ def extract_exif(path: Path, img: Image.Image | None = None) -> dict[str, object
 
     make = _get(0x010F)
     model = _get(0x0110)
-    if make or model:
-        info["camera"] = " ".join(str(x) for x in (make, model) if x).strip()
+    camera = clean_camera_model(model, make)
+    if camera:
+        info["camera"] = camera
 
     iso = _num(ifd.get(0x8827) or _get(0x8827))
     if iso is not None:
@@ -439,6 +486,31 @@ def make_thumb(img: Image.Image, thumb_dir: Path, digest: str, edge: int = THUMB
     work.thumbnail((edge, edge), Image.Resampling.LANCZOS)
     tmp = dest.with_suffix(".tmp")
     work.convert("RGB").save(tmp, "JPEG", quality=82, optimize=True)
+    os.replace(tmp, dest)
+    return str(dest)
+
+
+def full_preview_path(preview_dir: Path, digest: str) -> Path:
+    """全屏预览缓存路径（与 make_full_preview 共用，避免命名不一致）。"""
+    return preview_dir / f"{digest}{PREVIEW_CACHE_SUFFIX}.jpg"
+
+
+def make_full_preview(img: Image.Image, preview_dir: Path, digest: str) -> str:
+    """生成全屏预览 JPEG：**保持原始分辨率**、高质量，放大后细节清晰。
+
+    供浏览器无法直接显示的格式（RAW / TIFF / HEIC）走 ``/api/preview`` 时使用；
+    JPEG 等原生格式不经过这里，直接返回原图，避免有损重编码。
+
+    历史：v1 曾缩放到长边 1600 + quality 88，放大后明显发糊；v2 改为原始
+    分辨率 + quality 92，并用 ``_hq`` 文件名后缀与旧缓存隔离，确保老用户
+    不会继续命中低清缓存。
+    """
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    dest = full_preview_path(preview_dir, digest)
+    if dest.exists():
+        return str(dest)
+    tmp = dest.with_suffix(".tmp")
+    img.convert("RGB").save(tmp, "JPEG", quality=PREVIEW_JPEG_QUALITY, optimize=True)
     os.replace(tmp, dest)
     return str(dest)
 

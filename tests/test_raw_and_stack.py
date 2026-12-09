@@ -116,15 +116,56 @@ def test_raw_negatives_match_and_export(tmp_path: Path) -> None:
     assert plan.raw_count == 1
     assert plan.raw_items[0].kind == "raw"
     assert plan.raw_items[0].src.name == "DSC_0001.NEF"
+    # 照片与底片同批导出但目标分开：底片默认落在照片目录的 RAW 子目录
+    assert plan.raw_target_dir == (target / "RAW").resolve()
+    assert plan.raw_items[0].dst.parent == plan.raw_target_dir
+    assert plan.as_dict()["raw_target_dir"] == str(plan.raw_target_dir)
 
     result = execute_export(plan, write_sidecar=False, write_reports=False)
     assert result.raw_copied == 1
-    assert (target / "DSC_0001.NEF").exists()
+    assert (target / "DSC_0001.JPG").exists()   # 原文件名是 JPG（内容为测试图）
+    assert (target / "RAW" / "DSC_0001.NEF").exists()
+    assert not (target / "DSC_0001.NEF").exists()
+
+    # 显式指定独立底片目录：照片/底片分别落到两个完全独立的位置
+    raw_target = tmp_path / "NEGATIVES"
+    plan_sep = build_plan(db, root, tmp_path / "out_sep", selected_ids=[pid],
+                          scope="source", raw_source_dir=str(raw_dir),
+                          raw_target_dir=str(raw_target))
+    assert plan_sep.raw_target_dir == raw_target.resolve()
+    sep_result = execute_export(plan_sep, write_sidecar=False, write_reports=False)
+    assert sep_result.raw_copied == 1
+    assert (raw_target / "DSC_0001.NEF").exists()
+    assert not (tmp_path / "out_sep" / "DSC_0001.NEF").exists()
 
     # 未匹配到底片时只记录 missing，不阻断导出
     plan2 = build_plan(db, root, tmp_path / "out2", selected_ids=[pid],
                        scope="source", raw_source_dir=str(tmp_path / "empty"))
     assert plan2.raw_count == 0
+
+
+def test_export_api_raw_target_dir(tmp_path: Path) -> None:
+    root = tmp_path / "src"
+    root.mkdir()
+    raw_dir = tmp_path / "NEF"
+    raw_dir.mkdir()
+    (raw_dir / "DSC_0009.NEF").write_bytes(b"RAW" * 50)
+    db = Database(AppConfig(home=tmp_path / "home").db_path)
+    pid = _seed(db, root, "DSC_0009.JPG")
+    client = _app(tmp_path, root)
+
+    raw_target = tmp_path / "RAW_SEPARATE"
+    resp = client.post("/api/export/plan", json={
+        "target_dir": str(tmp_path / "photos"),
+        "selected_ids": [pid],
+        "raw_source_dir": str(raw_dir),
+        "raw_target_dir": str(raw_target),
+    })
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["count"] == 1 and body["raw_count"] == 1
+    assert body["raw_target_dir"] == str(raw_target.resolve())
+    assert body["raw_items"][0]["dst"].startswith(str(raw_target.resolve()))
 
 
 def test_export_sidecar_report_flags(tmp_path: Path) -> None:
@@ -143,3 +184,37 @@ def test_export_sidecar_report_flags(tmp_path: Path) -> None:
     result2 = execute_export(plan2, write_sidecar=True, write_reports=True)
     assert result2.sidecars >= 1
     assert result2.report_csv is not None
+
+
+def test_export_by_filter_category(tmp_path: Path) -> None:
+    """按筛选条件导出：category 与列表语义一致，可被导出计划沿用。"""
+    root = tmp_path / "src"
+    root.mkdir()
+    db = Database(AppConfig(home=tmp_path / "home").db_path)
+    _seed(db, root, "land.jpg")            # landscape
+    _seed(db, root, "person.jpg")          # landscape（将其改为 portrait）
+    db.execute("UPDATE assessments SET category='portrait' WHERE photo_id IN "
+               "(SELECT id FROM photos WHERE rel_path='person.jpg')")
+
+    all_plan = build_plan(db, root, tmp_path / "all", scope="source")
+    assert all_plan.count == 2
+
+    cat_plan = build_plan(db, root, tmp_path / "portrait", scope="source",
+                          category="portrait")
+    assert cat_plan.count == 1
+    assert cat_plan.items[0].rel_path == "person.jpg"
+
+
+def test_export_plan_api_accepts_category(tmp_path: Path) -> None:
+    """导出计划接口接收 category 筛选条件（空库也应正常返回，不因未知字段报错）。"""
+    root = tmp_path / "src"
+    root.mkdir()
+    client = _app(tmp_path, root)
+
+    resp = client.post("/api/export/plan", json={
+        "target_dir": str(tmp_path / "out"),
+        "scope": "source",
+        "category": "portrait",
+    })
+    assert resp.status_code == 200
+    assert resp.json()["count"] == 0

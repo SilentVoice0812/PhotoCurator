@@ -149,20 +149,22 @@ def compute_exposure(gray: np.ndarray) -> tuple[float, float, float, float, floa
 # 算子 3：噪声
 # ---------------------------------------------------------------------------
 def compute_noise(gray: np.ndarray) -> float:
-    """估计噪声水平，返回 0~1（越大越干净）。
+    """估计噪声水平，返回 0~1（**越大越干净**）。
 
-    方法：分块估计噪声，只在**有纹理但非硬边缘**的块上取样。
+    采用平坦区噪声估计（flat-field MAD）——这是图像质量评估的常规做法：
 
-    为什么不直接用全图 MAD：全图高频残差里混着纹理与边缘，而且——
-    **一张严重模糊的照片高频能量极低，会被误判成「噪声很低」而拿到高分**，
-    这会让模糊图在噪声维度上得高分，抵消合焦维度的扣分。
-    所以这里用分块 + 局部方差筛选，只信中等活动度的块。
+    * 把图切成 32x32 块，每块用 ``中值滤波残差的 MAD`` 估一个噪声 sigma；
+    * **只在平坦块（局部活动度最低的一批）上取样**：平坦区几乎没有真实纹理，
+      残差主要来自传感器/压缩噪声，是噪声最干净的观测窗口；
+    * 硬边缘与强纹理块被排除，避免把细节误当成噪声。
 
-    分块策略：
-    1. 切成 32x32 的块；
-    2. 每块算 Laplacian 方差（局部活动度）与 MAD 噪声估计；
-    3. 只取活动度在「有纹理」区间的块求中位数噪声；
-    4. 若无合格块，退回全图估计并按低置信度打折。
+    为什么不再用「整体活动度 detail_factor」惩罚低纹理图（历史 bug）：
+    人像的大面积柔和肤色、虚化背景本身纹理就少，但那不是噪声。旧实现把
+    「纹理少」当成「噪声不可信」，用 detail_factor 把这类图的噪声分硬砍到
+    0.25，于是干净的人像被大量误判为「噪声偏重」，甚至出现「加噪后分数反而
+    上升」的颠倒现象。噪声分只应衡量画面有多干净，与纹理多少无关。
+
+    参数 ``sigma`` 的经验尺度：JPEG 压缩噪声 sigma≈1~3，明显颗粒 sigma>5。
     """
     h, w = gray.shape[:2]
     block = 32
@@ -187,25 +189,20 @@ def compute_noise(gray: np.ndarray) -> float:
     sig = np.array(sigmas)
     act = np.array(activities)
 
-    # 活动度分位：低于 30 分位是平坦区（无信息），高于 85 分位是硬边缘（噪声估计失真）
-    lo = float(np.percentile(act, 30))
-    hi = float(np.percentile(act, 85))
-    selected = sig[(act >= lo) & (act <= hi)]
-
-    if selected.size >= 3:
-        sigma = float(np.median(selected))
+    # 平坦区 = 活动度最低的 35% 块：这里残差以噪声为主，纹理最少
+    flat_thresh = float(np.percentile(act, 35))
+    flat_sig = sig[act <= flat_thresh]
+    if flat_sig.size >= 3:
+        sigma = float(np.median(flat_sig))
         confidence = 1.0
     else:
+        # 极端情况（如全图都是强纹理）：退回全图中位数并打折
         sigma = float(np.median(sig))
-        confidence = 0.6
+        confidence = 0.5
 
-    # 关键修正：若图像整体活动度极低（严重模糊/过曝），说明根本没有纹理信号，
-    # 此时不该因为「没有噪声」而给满分。
-    overall_activity = float(np.median(act))
-    detail_factor = float(np.clip(overall_activity / 60.0, 0.25, 1.0))
-
-    score = float(np.clip(1.0 - sigma / 12.0, 0.0, 1.0))
-    return float(np.clip(score * (0.5 + 0.5 * confidence) * detail_factor, 0.0, 1.0))
+    # sigma 0 → 1.0（极干净），sigma≥10 → 0.0（噪声严重）
+    score = float(np.clip(1.0 - sigma / 10.0, 0.0, 1.0))
+    return float(np.clip(score * (0.7 + 0.3 * confidence), 0.0, 1.0))
 
 
 # ---------------------------------------------------------------------------
@@ -400,11 +397,11 @@ def template_suggestions(
             priority=3,
         ))
 
-    # 噪声
+    # 噪声（仅按批内相对位置给建议，不臆测成因）
     if noise_percentile < 0.25:
         out.append(PostSuggestion(
             tool="Lightroom", param="降噪", value="10 ~ 20（亮度）",
-            reason="噪声水平处于本批次后 25%，可能是高 ISO 或暗光拍摄",
+            reason="噪声控制处于本批次后 25%，如需更干净可适当降噪",
             priority=2,
         ))
 

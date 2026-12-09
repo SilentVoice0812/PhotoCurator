@@ -57,6 +57,18 @@ class LLMUsage:
         }
 
 
+class TruncatedResponse(ProviderError):
+    """模型输出被 max_tokens 截断（思考过程吃光了预算）。
+
+    这类失败**重试有用**：换更小的 ``detail``/更高的 max_tokens 再试即可，
+    与普通网络异常区分开，调用方可以据此决定是否放宽预算重试。
+    """
+
+    def __init__(self, message: str, reasoning: str = "") -> None:
+        super().__init__(message)
+        self.reasoning = reasoning
+
+
 @dataclass(slots=True)
 class LLMResponse:
     """一次调用的结果。"""
@@ -221,7 +233,9 @@ class OpenAICompatProvider:
                     )
                     if quota_exhausted:
                         raise ProviderError(f"大模型额度已用尽：{body}")
-                    delay = 2.0 * (2 ** attempt)
+                    # 退避 1/2/4s（原 2/4/8s）：限流恢复后无需等那么久，
+                    # 批量点评时三次重试最多省 9 秒。
+                    delay = 1.0 * (2 ** attempt)
                     log.warning("大模型限流(429)，第 %d 次退避 %.1fs：%s", attempt + 1, delay, body)
                     time.sleep(delay)
                     last_exc = ProviderError(f"HTTP 429: {body}")
@@ -257,7 +271,11 @@ class OpenAICompatProvider:
         prompt: str,
         image_b64: str,
         detail: str = "low",
-        max_tokens: int = 6000,
+        # 固定 JSON 输出（分类+四维+2~3 句点评+问题/后期清单）本身只需 ~800 token，
+        # 但推理模型（MiniMax-M3.1-Flash / M3）会先写一长段 reasoning_content，
+        # 2000 的预算经常被思考吃光 → finish_reason=length → content 为空 → 点评失败。
+        # 因此把预算放宽到 8000，并在被截断时自动加倍重试（见 _post_with_retry）。
+        max_tokens: int = 8000,
         temperature: float = 0.3,
     ) -> LLMResponse:
         """带图片的对话（MiniMax 原生多模态）。"""
@@ -287,14 +305,53 @@ class OpenAICompatProvider:
         }
         t0 = time.time()
         data = self._post(payload)
-        return self._parse(data, time.time() - t0)
+        try:
+            return self._parse(data, time.time() - t0)
+        except TruncatedResponse:
+            # 思考过程吃光了预算 → 加倍预算重试一次。
+            # 二次仍截断就如实抛错，让上层降级为「仅本地评分」。
+            retry_payload = {**payload, "max_tokens": max_tokens * 2}
+            log.info("大模型输出被截断，max_tokens 加倍到 %d 重试", retry_payload["max_tokens"])
+            data = self._post(retry_payload)
+            return self._parse(data, time.time() - t0)
 
     def _parse(self, data: dict[str, Any], elapsed: float) -> LLMResponse:
+        """解析响应。
+
+        **MiniMax 推理模型的关键坑**：模型的思考过程放在 ``reasoning_content``
+        字段里，而 ``content`` 才是最终答案。当思考过程很长时，max_tokens 会被
+        思考吃光，响应变成 ``finish_reason='length'`` + ``content=''`` —— 旧实现
+        直接报「响应结构异常」，用户看到的就是「AI 点评失败」。
+
+        这里做三件事：
+        1. ``content`` 为空时，回退到 ``reasoning_content`` 里找 JSON；
+        2. ``finish_reason == 'length'`` 时抛 :class:`TruncatedResponse`，
+           让上层能用更大的预算重试；
+        3. 正常情况下保持原有行为不变。
+        """
         try:
-            content = data["choices"][0]["message"]["content"]
+            choice = data["choices"][0]
+            message = choice["message"]
         except (KeyError, IndexError, TypeError) as exc:
             raise ProviderError(f"响应结构异常：{str(data)[:300]}") from exc
+
+        content = message.get("content")
+        reasoning = message.get("reasoning_content") or ""
         raw = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+        if not raw.strip() and isinstance(reasoning, str):
+            # 思考过程里模型常常已经把 JSON 写出来了（只是没写完），
+            # 交给 extract_json 的平衡括号兜底去捞。
+            raw = reasoning
+
+        finish_reason = str(choice.get("finish_reason") or "")
+        if finish_reason == "length" and not extract_json(raw):
+            usage_raw = data.get("usage") or {}
+            raise TruncatedResponse(
+                f"模型输出被 max_tokens 截断（思考过程占用了预算，"
+                f"生成 {usage_raw.get('completion_tokens', 0)} tokens）",
+                reasoning=reasoning if isinstance(reasoning, str) else "",
+            )
+
         usage_raw = data.get("usage") or {}
         usage = LLMUsage(
             prompt_tokens=int(usage_raw.get("prompt_tokens") or 0),
@@ -325,9 +382,10 @@ def encode_image_b64(data: bytes) -> str:
 
 #: 已知的 OpenAI 兼容预设（界面下拉框）
 PROVIDER_PRESETS: list[dict[str, str]] = [
-    {"label": "MiniMax（国内推荐）", "base_url": "https://api.minimaxi.com/v1", "model": "MiniMax-M3"},
-    {"label": "MiniMax（备用域名）", "base_url": "https://api.minimax.cn/v1", "model": "MiniMax-M3"},
-    {"label": "MiniMax（海外）", "base_url": "https://api.minimax.io/v1", "model": "MiniMax-M3"},
+    {"label": "MiniMax M3.1 Flash（快·推荐）", "base_url": "https://api.minimaxi.com/v1", "model": "MiniMax-M3.1-Flash"},
+    {"label": "MiniMax M3（深度思考）", "base_url": "https://api.minimaxi.com/v1", "model": "MiniMax-M3"},
+    {"label": "MiniMax（备用域名）", "base_url": "https://api.minimax.cn/v1", "model": "MiniMax-M3.1-Flash"},
+    {"label": "MiniMax（海外）", "base_url": "https://api.minimax.io/v1", "model": "MiniMax-M3.1-Flash"},
     {"label": "通义千问 Qwen-VL", "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "model": "qwen-vl-max"},
     {"label": "智谱 GLM-4V", "base_url": "https://open.bigmodel.cn/api/paas/v4", "model": "glm-4v-plus"},
     {"label": "OpenAI", "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini"},

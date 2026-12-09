@@ -98,7 +98,7 @@ TEMPLATES: dict[str, CategoryTemplate] = {
 CLASS_PROMPTS: dict[str, str] = {
     "landscape": "a wide landscape photograph of mountains and sky, outdoor nature scenery, no people",
     "portrait": "a close-up portrait photograph of one person's face and head, studio portrait, face filling the frame",
-    "cos": "a cosplay portrait of a person wearing an elaborate costume and heavy makeup, costume photography with a posing subject",
+    "cos": "a cosplay portrait of an anime or game character, brightly colored wig or ornate hair accessory, elaborate theatrical costume, heavy dramatic makeup, colored contact lenses with non-brown iris, convention cosplay photography",
     "street": "a candid street photograph of everyday life in a city, pedestrians and shops, documentary photography",
     "architecture": "an architectural photograph of buildings and geometric structures, facade with windows",
     "night": "a night photograph of a city at night, dark scene lit by neon signs and street lamps",
@@ -113,7 +113,7 @@ CLASS_PROMPTS: dict[str, str] = {
 CLASS_NEGATIVE_PROMPTS: dict[str, str] = {
     "landscape": "a portrait of a person, a close-up of a face, a screenshot, a cartoon drawing",
     "portrait": "a wide landscape, a building, an empty room, a landscape panorama, a text document",
-    "cos": "a plain daily portrait without costume, a landscape photo, a screenshot",
+    "cos": "a plain daily portrait without costume, an elegant evening gown or red dress fashion portrait, a natural black hair beauty shot, a landscape photo, a screenshot",
     "street": "a studio product shot, a posed indoor portrait, a plain sky, a screenshot",
     "architecture": "a person close-up, a nature landscape, food photography, a pet portrait",
     "night": "a daytime outdoor scene, a bright studio photograph, a plain wall",

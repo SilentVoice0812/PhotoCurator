@@ -2,15 +2,31 @@
 """PhotoCurator Windows 打包配置（PyInstaller onedir）。
 
 设计要点：
-- 排除 torch / open_clip / pyiqa / onnxruntime：这些是可选模型层，代码里都是
-  函数内惰性 import，未安装时自动降级为启发式算子，不影响主流程。
+- 排除 torch / open_clip / pyiqa / onnxruntime / rembg：这些是可选模型层，
+  代码里都是函数内惰性 import，未安装时自动降级为启发式算子，不影响主流程。
+  打包进去会让体积从约 300MB 涨到 2GB+，所以只在源码环境提供。
+- 例外：YuNet 人脸检测模型（228KB ONNX）随包分发，零依赖生效——
+  人像构图 + 闭眼检测这两个 P0 改进在桌面版也能用。
+- U²-Net / pyiqa 在设置里如实显示「打包版未含」，用户勾选后自动降级不报错。
 - 前端 web/dist 作为数据文件打进去，桌面壳直接从包内读取。
 - onedir 而非 onefile：启动快、无解压临时目录、便于用户替换配置文件。
 """
 
+import sysconfig
+from pathlib import Path
+
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 block_cipher = None
+
+# pillow-heif 的原生 DLL 直接放在 site-packages 根目录（带哈希后缀），
+# PyInstaller 没有对应 hook，必须显式收集，否则打包版打开 HEIC 会加载失败。
+_site_packages = Path(sysconfig.get_paths()["purelib"])
+_heif_binaries = [
+    (str(p), ".")
+    for pattern in ("libheif*.dll", "libde265*.dll", "libx265*.dll", "_pillow_heif*.pyd")
+    for p in sorted(_site_packages.glob(pattern))
+]
 
 # 前端构建产物
 datas = collect_data_files('photocurator')
@@ -40,11 +56,13 @@ hiddenimports = [
     'rawpy',
     'imageio',
     'pillow_heif',
+    '_pillow_heif',
+    'pillow_heif.HeifImagePlugin',
 ]
 
 excludes = [
     'torch', 'torchvision', 'open_clip', 'open_clip_torch',
-    'pyiqa', 'onnxruntime', 'tensorrt',
+    'pyiqa', 'onnxruntime', 'rembg', 'tensorrt',
     'matplotlib', 'scipy', 'sklearn', 'pandas', 'jupyter', 'IPython',
     'pytest', 'mypy', 'ruff',
 ]
@@ -52,7 +70,7 @@ excludes = [
 a = Analysis(
     ['launcher.py'],
     pathex=['.'],
-    binaries=[],
+    binaries=_heif_binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
@@ -83,7 +101,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=None,
+    icon='assets/app_icon.ico',
 )
 
 coll = COLLECT(

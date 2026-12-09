@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,7 +28,7 @@ MINIMAX_BASE_URLS: tuple[str, ...] = (
     "https://api.minimax.io/v1",
 )
 DEFAULT_BASE_URL = MINIMAX_BASE_URLS[0]
-DEFAULT_MODEL = "MiniMax-M3"
+DEFAULT_MODEL = "MiniMax-M3.1-Flash"
 
 #: 图片送入大模型前的最大边长（像素）。MiniMax 单图上限 10MB，长边 1568 是
 #: OpenAI 兼容协议里 detail=high 的推荐上限，在此之上收益递减。
@@ -57,9 +58,22 @@ class AppConfig:
 
     # ---- 评分 ----
     use_models: bool = True  # 是否启用 L2 模型层（pyiqa / CLIP）
+    use_subject_detection: bool = True  # YuNet 主体检测（人像构图 + 闭眼硬伤），零新增依赖
+    use_rembg: bool = False  # U²-Net 主体分割兜底（通用主体，首次下载约 4.7MB）
+    use_pyiqa: bool = False  # pyiqa 无参考质量指标（需装模型层依赖，失败自动降级）
+    pyiqa_metric: str = "musiq"  # musiq（默认，100MB）/ clipiqa+（244MB）/ clipiqa
+    #: **可同时启用多个** pyiqa 指标（如 musiq + clipiqa+），融合时取平均分。
+    #: 保留 ``pyiqa_metric`` 是为了兼容旧配置：只有一个时它等于列表首项。
+    pyiqa_metrics: list[str] = field(default_factory=list)
     use_llm: bool = False  # 是否启用 L4 大模型层
-    llm_top_n: int = 30  # 大模型只处理 Top-N 候选
+    llm_top_n: int = 30  # 手动批量点评时的 Top-N 候选数
     llm_threshold_band: float = 8.0  # 阈值附近 ±N 分也送审
+    llm_score_weight: float = 0.5  # 大模型评分权重；本地算法权重 = 1 - 该值
+    #: 本地评分基准：absolute（绝对分，跨批稳定，默认）| percentile（旧批内分位）
+    score_mode: str = "absolute"
+    #: 各本地画质模型的相对权重（metric -> 非负权重）。空字典 = 全部等权取平均。
+    #: 例：{"musiq": 2, "clipiqa+": 1} 表示 MUSIQ 的影响是 CLIP-IQA+ 的两倍。
+    model_weights: dict[str, float] = field(default_factory=dict)
 
     # ---- 大模型 Provider ----
     llm_base_url: str = DEFAULT_BASE_URL
@@ -127,8 +141,10 @@ import json as _json
 
 _SETTINGS_FILE = "settings.json"
 _PERSIST_KEYS = (
-    "source_dir", "target_dir", "copy_mode", "use_models", "use_llm",
-    "llm_base_url", "llm_model", "llm_top_n", "llm_api_key",
+    "source_dir", "target_dir", "copy_mode", "use_models", "use_subject_detection",
+    "use_rembg", "use_pyiqa", "pyiqa_metric", "pyiqa_metrics", "use_llm",
+    "llm_base_url", "llm_model", "llm_top_n",
+    "llm_score_weight", "llm_api_key", "score_mode", "model_weights",
 )
 
 
@@ -181,7 +197,8 @@ def _is_nullish(v: object) -> bool:
 
 def apply_settings(cfg: AppConfig, home: Path | None = None) -> AppConfig:
     """把本机设置覆盖到配置对象（环境变量里已有的 Key 优先）。"""
-    for k, v in load_settings(home).items():
+    settings = load_settings(home)
+    for k, v in settings.items():
         if k not in _PERSIST_KEYS:
             continue
         if _is_nullish(v):
@@ -191,6 +208,12 @@ def apply_settings(cfg: AppConfig, home: Path | None = None) -> AppConfig:
             continue
         if k == "llm_api_key" and cfg.llm_api_key:
             continue  # 环境变量优先
+        if k == "pyiqa_metrics":
+            # 多模型列表：旧配置只有 pyiqa_metric，这里做兼容迁移
+            if not isinstance(v, list):
+                continue
+            cfg.pyiqa_metrics = [str(x) for x in v if isinstance(x, str) and x]
+            continue
         if k in ("source_dir", "target_dir"):
             p = Path(str(v)).expanduser()
             # 目录不存在（磁盘未挂载/路径写错）时按空处理，避免后续操作全部失败
@@ -198,4 +221,53 @@ def apply_settings(cfg: AppConfig, home: Path | None = None) -> AppConfig:
                 continue
             v = p
         setattr(cfg, k, v)
+    try:
+        cfg.llm_score_weight = min(1.0, max(0.0, float(cfg.llm_score_weight)))
+    except (TypeError, ValueError):
+        cfg.llm_score_weight = 0.5
+    if getattr(cfg, "score_mode", None) not in ("absolute", "percentile"):
+        # 配置写错时安全回落到绝对分，不让分数体系意外切换
+        cfg.score_mode = "absolute"
+    cfg.model_weights = sanitize_model_weights(getattr(cfg, "model_weights", None))
+    # settings.json 里若显式写了 pyiqa_metrics（哪怕是空列表），说明用户主动
+    # 管理过多选状态，不应再用旧的单值 pyiqa_metric 兜底；只有旧配置（根本没有
+    # 这个键）才需要迁移。
+    _sync_pyiqa_metrics(cfg, legacy_fallback=("pyiqa_metrics" not in settings))
     return cfg
+
+
+def sanitize_model_weights(raw: object) -> dict[str, float]:
+    """清洗本地模型权重：只保留正数有限值；空字典表示等权取平均。"""
+    cleaned: dict[str, float] = {}
+    if isinstance(raw, dict):
+        for name, val in raw.items():
+            if not isinstance(name, str) or not name:
+                continue
+            try:
+                w = float(val)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(w) and w > 0:
+                cleaned[name] = w
+    return cleaned
+
+
+def _sync_pyiqa_metrics(cfg: AppConfig, legacy_fallback: bool = True) -> None:
+    """保持 ``pyiqa_metrics`` 与 ``pyiqa_metric`` / ``use_pyiqa`` 三者一致。
+
+    - 旧配置只有 ``pyiqa_metric``（单值）→ 迁移成单元素列表；
+    - ``legacy_fallback=True`` 且列表为空但 ``use_pyiqa`` 为 True → 用
+      ``pyiqa_metric`` 兜底（兼容老版本配置）；
+    - ``legacy_fallback=False`` 且列表为空 → 视为用户主动全部取消，关闭；
+    - 列表非空 → ``pyiqa_metric`` 同步为列表首项（兼容旧代码路径）。
+    """
+    metrics = [m for m in (cfg.pyiqa_metrics or []) if isinstance(m, str) and m]
+    if not metrics and legacy_fallback and cfg.use_pyiqa and cfg.pyiqa_metric:
+        metrics = [cfg.pyiqa_metric]
+    cfg.pyiqa_metrics = metrics
+    if metrics:
+        cfg.use_pyiqa = True
+        cfg.pyiqa_metric = metrics[0]
+    elif cfg.use_pyiqa and not metrics:
+        # 开启了但一个模型都没选：没有模型可跑，退回关闭更诚实
+        cfg.use_pyiqa = False

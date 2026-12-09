@@ -9,14 +9,18 @@ from .deterministic import (
     template_suggestions,
     technical_subscores,
 )
-from .fusion import BatchNormalizer, DimensionInput, FusedScore, fuse, normalize_metric, percentile_rank, spearman
+from .fusion import (
+    AbsoluteNormalizer, BatchNormalizer, DimensionInput, FusedScore, fuse,
+    make_normalizer, normalize_metric, percentile_rank, spearman, weighted_metric_mean,
+)
 from .models import MODEL_VERSION, MetricResult, get_backend, model_status
 from .templates import CATEGORY_LABELS, DIMENSIONS, DIMENSION_LABELS, TEMPLATES, get_template, mix_weights
 
 __all__ = [
     "ALGO_VERSION", "MODEL_VERSION", "DeterministicMetrics", "analyze_image", "analyze_path",
-    "template_suggestions", "technical_subscores", "BatchNormalizer", "DimensionInput",
-    "FusedScore", "fuse", "normalize_metric", "percentile_rank", "spearman",
+    "template_suggestions", "technical_subscores", "BatchNormalizer", "AbsoluteNormalizer",
+    "make_normalizer", "DimensionInput", "FusedScore", "fuse", "normalize_metric",
+    "percentile_rank", "spearman", "weighted_metric_mean",
     "MetricResult", "get_backend", "model_status", "ClassificationResult",
     "classify_image", "classifier_status", "CATEGORY_LABELS", "DIMENSIONS",
     "DIMENSION_LABELS", "TEMPLATES", "get_template", "mix_weights",
