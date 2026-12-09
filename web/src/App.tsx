@@ -1,10 +1,53 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { MouseEvent as ReactMouseEvent } from 'react'
+import type { MouseEvent as ReactMouseEvent, ReactNode } from 'react'
 import {
   api, AppConfig, DeletePlanResponse, ExportPlanResponse, JobState, LocalModelsResponse,
   PhotoBrief, PhotoDetail, StatusResponse,
 } from './lib/api'
 import './styles.css'
+
+/* -------------------------------------------------------------------------- */
+/* 内联 SVG 图标：统一 1.7px 线性描边，颜色继承 currentColor，自动适配明暗主题。 */
+/* -------------------------------------------------------------------------- */
+type IconName = 'spec' | 'moon' | 'sun' | 'heart' | 'heartFill' | 'search' | 'caret'
+  | 'sortDown' | 'sortUp' | 'sparkle' | 'check' | 'close' | 'stack' | 'warning'
+  | 'chevronLeft' | 'chevronRight' | 'zoomIn' | 'zoomOut' | 'reset' | 'info'
+  | 'folder' | 'filter'
+
+const ICON_PATHS: Record<IconName, ReactNode> = {
+  spec: <><path d="M6 3h9l4 4v14H6z" /><path d="M14 3v5h5" /><path d="M9 13h7M9 17h7" /></>,
+  moon: <path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a6.8 6.8 0 0 0 10.5 10.5z" />,
+  sun: <><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" /></>,
+  heart: <path d="M12 20s-7.5-4.7-9.3-9.2C1.3 7.2 3.4 4 6.8 4c2 0 3.6 1.2 5.2 3 1.6-1.8 3.2-3 5.2-3 3.4 0 5.5 3.2 4.1 6.8C19.5 15.3 12 20 12 20z" />,
+  heartFill: <path d="M12 20s-7.5-4.7-9.3-9.2C1.3 7.2 3.4 4 6.8 4c2 0 3.6 1.2 5.2 3 1.6-1.8 3.2-3 5.2-3 3.4 0 5.5 3.2 4.1 6.8C19.5 15.3 12 20 12 20z" fill="currentColor" stroke="none" />,
+  search: <><circle cx="10.5" cy="10.5" r="6.5" /><path d="M15.5 15.5L21 21" /></>,
+  caret: <path d="M6 9l6 6 6-6" />,
+  sortDown: <path d="M12 4v16m0 0l-5-5m5 5l5-5" />,
+  sortUp: <path d="M12 20V4m0 0L7 9m5-5l5 5" />,
+  sparkle: <><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z" /><path d="M19 16l.7 2L22 19l-2.3.9L19 22l-.7-2.1L16 19l2.3-1z" /></>,
+  check: <path d="M4 12.5l5 5L20 6.5" />,
+  close: <path d="M5 5l14 14M19 5L5 19" />,
+  stack: <><rect x="7" y="3" width="13" height="13" rx="1.5" /><path d="M4 7v13h13" /></>,
+  warning: <><path d="M12 3l9.5 17H2.5z" /><path d="M12 9v5M12 17.2v.1" /></>,
+  chevronLeft: <path d="M15 4l-8 8 8 8" />,
+  chevronRight: <path d="M9 4l8 8-8 8" />,
+  zoomIn: <><circle cx="10.5" cy="10.5" r="6.5" /><path d="M10.5 7.5v6M7.5 10.5h6M15.5 15.5L21 21" /></>,
+  zoomOut: <><circle cx="10.5" cy="10.5" r="6.5" /><path d="M7.5 10.5h6M15.5 15.5L21 21" /></>,
+  reset: <><path d="M4 11a8 8 0 1 1 2.3 6.7" /><path d="M4 5v6h6" /></>,
+  info: <><circle cx="12" cy="12" r="9" /><path d="M12 11v6M12 7.5v.1" /></>,
+  folder: <path d="M3 6.5h6l2 2h10v10a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5z" />,
+  filter: <path d="M3 5h18l-7 8v6l-4 2v-8z" />,
+}
+
+function Icon({ name, size = 16, className = '' }: { name: IconName; size?: number; className?: string }) {
+  return (
+    <svg className={`ic ${className}`} width={size} height={size} viewBox="0 0 24 24" fill="none"
+      stroke="currentColor" strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round"
+      aria-hidden="true" focusable="false">
+      {ICON_PATHS[name]}
+    </svg>
+  )
+}
 
 const STEPS = [
   { no: '01', key: 'setup', target: 'setup', title: '源与目标', desc: '选择路径与输出方式', danger: false },
@@ -49,6 +92,36 @@ function starRange(star: number): { min_score?: number; max_score?: number } {
 /** 星级文本：实心★ + 空心☆。 */
 function starText(star: number): string {
   return '★'.repeat(star) + '☆'.repeat(Math.max(0, 5 - star))
+}
+
+/** 分数环：SVG 圆环按总分填充，颜色随分数档位变化。 */
+function ScoreRing({ score, size = 88 }: { score: number | null; size?: number }) {
+  const val = score == null || !Number.isFinite(score) ? null : Math.max(0, Math.min(100, score))
+  const r = 42
+  const circumference = 2 * Math.PI * r
+  const offset = circumference * (1 - (val ?? 0) / 100)
+  return (
+    <svg className={`score-ring tier-${val == null ? 'na' : scoreToStar(val)}`}
+      width={size} height={size} viewBox="0 0 100 100" role="img"
+      aria-label={val == null ? '尚未评分' : `总分 ${Math.round(val)}`}>
+      <circle className="ring-track" cx="50" cy="50" r={r} />
+      {val != null && (
+        <circle className="ring-value" cx="50" cy="50" r={r}
+          strokeDasharray={circumference} strokeDashoffset={offset}
+          transform="rotate(-90 50 50)" />
+      )}
+      <text className="ring-num" x="50" y="55" textAnchor="middle">
+        {val == null ? '—' : Math.round(val)}
+      </text>
+    </svg>
+  )
+}
+
+/** 维度分数 → 语义色 class：<50 弱项 / <75 中等 / ≥75 强项。 */
+function dimTier(v: number): string {
+  if (v < 0.5) return 'weak'
+  if (v < 0.75) return 'mid'
+  return 'strong'
 }
 
 /** 可筛选的图片格式（与扫描器支持的扩展名一致）。 */
@@ -122,6 +195,7 @@ export default function App() {
   // 评分状态筛选：''=全部 / unscored=未评分 / local=已本地评分 / ai=已AI评分
   // 与列表、批量点评、导出、删除共用同一条件，保证「所见即所得」
   const [scoreStatus, setScoreStatus] = useState<string>('')
+  const [showAdvanced, setShowAdvanced] = useState(false)
   const [showFormatMenu, setShowFormatMenu] = useState(false)
   // 一键 AI 点评下拉：按筛选结果 / 按勾选照片
   const [showReviewMenu, setShowReviewMenu] = useState(false)
@@ -234,6 +308,35 @@ export default function App() {
   useEffect(() => {
     document.documentElement.dataset.theme = theme
   }, [theme])
+
+  // 左侧步骤高亮跟随主内容区滚动；点击导航触发的平滑滚动由浏览器处理，
+  // 这里用 root=stage 的 IntersectionObserver 反推当前所在 section。
+  const navClickUntil = useRef(0)
+  useEffect(() => {
+    const stage = document.querySelector('.stage')
+    if (!stage) return
+    const targets = STEPS.map((s) => document.getElementById(s.target)).filter(
+      (el, i, arr): el is HTMLElement => !!el && arr.indexOf(el) === i
+    )
+    if (!targets.length) return
+    const visible = new Map<string, number>()
+    const observer = new IntersectionObserver((entries) => {
+      for (const e of entries) {
+        if (e.isIntersecting) visible.set(e.target.id, e.intersectionRatio)
+        else visible.delete(e.target.id)
+      }
+      // 取可见比例最高的 section；没有可见 section 时保持原样（避免跳变）
+      let bestId: string | null = null
+      let best = 0
+      visible.forEach((ratio, id) => { if (ratio > best) { best = ratio; bestId = id } })
+      if (bestId && Date.now() >= navClickUntil.current) {
+        const matched = STEPS.find((s) => s.target === bestId)
+        if (matched) setStep(matched.key)
+      }
+    }, { root: stage, threshold: [0, 0.15, 0.35, 0.6] })
+    targets.forEach((t) => observer.observe(t))
+    return () => observer.disconnect()
+  }, [])
 
   // 初始加载配置
   useEffect(() => {
@@ -1173,14 +1276,15 @@ export default function App() {
           )}
         </div>
         <div className="appbar-actions">
-          <button className="icon-btn" onClick={() => setShowSpec(true)} title="设计规范">规范</button>
+          <button className="icon-btn" onClick={() => setShowSpec(true)} title="设计规范" aria-label="设计规范"><Icon name="spec" /></button>
           <button
             className="icon-btn"
             aria-pressed={theme === 'dark'}
             onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}
-            title="切换主题"
+            title={theme === 'light' ? '切换到暗色主题' : '切换到浅色主题'}
+            aria-label={theme === 'light' ? '切换到暗色主题' : '切换到浅色主题'}
           >
-            {theme === 'light' ? '暗' : '亮'}
+            <Icon name={theme === 'light' ? 'moon' : 'sun'} />
           </button>
         </div>
       </header>
@@ -1196,6 +1300,7 @@ export default function App() {
               aria-current={step === s.key ? 'step' : undefined}
               onClick={() => {
                 setStep(s.key)
+                navClickUntil.current = Date.now() + 900
                 document.getElementById(s.target)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
               }}
             >
@@ -1304,7 +1409,7 @@ export default function App() {
               <button
                 className="chip" aria-pressed={view === 'favorite'}
                 onClick={() => setView('favorite')}
-              >♥ 收藏 <span className="chip-count">{histStats.favorite}</span></button>
+              ><Icon name="heart" size={14} /> 收藏 <span className="chip-count">{histStats.favorite}</span></button>
               <button
                 className="chip" aria-pressed={view === 'source'}
                 onClick={() => setView('source')}
@@ -1379,94 +1484,12 @@ export default function App() {
                 </select>
               </div>
 
-              <div className="filter-group star-filter">
-                <label className="field-label" style={{ margin: 0 }}>星级</label>
-                <div className="star-chips">
-                  {[0, 1, 2, 3, 4, 5].map((n) => (
-                    <button
-                      key={n}
-                      className={`chip star-chip${filterStar === n ? ' is-on' : ''}`}
-                      aria-pressed={filterStar === n}
-                      title={n === 0 ? '不限星级' : `${starText(n)}（${n === 1 ? 0 : (n - 1) * 20 + 1}–${n * 20} 分）`}
-                      onClick={() => setFilterStar(n)}
-                    >{n === 0 ? '全部' : starText(n)}</button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="filter-group search-filter">
-                <label className="field-label" style={{ margin: 0 }}>文件名</label>
-                <div className="search-box">
-                  <span className="search-icon">⌕</span>
-                  <input
-                    className="path-input search-input" value={search}
-                    placeholder="输入文件名模糊搜索，如 DSC_9485"
-                    onChange={(e) => setSearch(e.target.value)}
-                    aria-label="按文件名搜索"
-                  />
-                  {search && (
-                    <button className="btn btn-sm btn-quiet" onClick={() => setSearch('')}>清除</button>
-                  )}
-                </div>
-              </div>
-
               <div className="filter-group">
-                <label className="field-label" style={{ margin: 0 }}>拍摄日期</label>
-                <input
-                  className="path-input date-input" type="date" value={dateFrom}
-                  onChange={(e) => setDateFrom(e.target.value)}
-                  aria-label="开始日期"
-                />
-                <span className="date-sep">至</span>
-                <input
-                  className="path-input date-input" type="date" value={dateTo}
-                  onChange={(e) => setDateTo(e.target.value)}
-                  aria-label="结束日期"
-                />
-                {(dateFrom || dateTo) && (
-                  <button className="btn btn-sm btn-quiet"
-                    onClick={() => { setDateFrom(''); setDateTo('') }}>清除</button>
-                )}
-              </div>
-
-              <div className="filter-group format-group">
-                <label className="field-label" style={{ margin: 0 }}>格式</label>
-                <div className="format-menu">
-                  <button
-                    className="btn btn-sm format-trigger"
-                    onClick={() => setShowFormatMenu((v) => !v)}
-                  >{formatFilter
-                      ? formatFilter.split(',').map((f) => f.toUpperCase()).join(' / ')
-                      : '全部格式'}
-                    <span className="caret">▾</span></button>
-                  {showFormatMenu && (
-                    <>
-                      <div className="menu-backdrop" onClick={() => setShowFormatMenu(false)} />
-                      <div className="format-pop">
-                        {FORMAT_OPTIONS.map((f) => {
-                          const list = formatFilter ? formatFilter.split(',') : []
-                          const on = list.includes(f.value)
-                          return (
-                            <label key={f.value} className="format-item">
-                              <input
-                                type="checkbox" checked={on}
-                                onChange={() => {
-                                  const next = on
-                                    ? list.filter((x) => x !== f.value)
-                                    : [...list, f.value]
-                                  setFormatFilter(next.join(','))
-                                }}
-                              />
-                              <span>{f.label}</span>
-                            </label>
-                          )
-                        })}
-                        <button className="btn btn-sm btn-quiet format-clear"
-                          onClick={() => setFormatFilter('')}>全部格式</button>
-                      </div>
-                    </>
-                  )}
-                </div>
+                <button
+                  className={`btn btn-sm advanced-trigger${showAdvanced ? ' is-open' : ''}${hasActiveFilter ? ' has-active' : ''}`}
+                  aria-expanded={showAdvanced}
+                  onClick={() => setShowAdvanced((v) => !v)}
+                ><Icon name="filter" size={14} /> 高级筛选{hasActiveFilter && <i className="adv-dot" />}<Icon name="caret" size={13} className={showAdvanced ? 'flip' : ''} /></button>
               </div>
 
               <div className="sort-bar">
@@ -1484,7 +1507,7 @@ export default function App() {
                   className="btn btn-sm btn-quiet sort-dir"
                   title={sortDir === 'desc' ? '当前：降序，点击切换为升序' : '当前：升序，点击切换为降序'}
                   onClick={() => setSortDir(sortDir === 'desc' ? 'asc' : 'desc')}
-                >{sortDir === 'desc' ? '↓ 降序' : '↑ 升序'}</button>
+                ><Icon name={sortDir === 'desc' ? 'sortDown' : 'sortUp'} size={14} /> {sortDir === 'desc' ? '降序' : '升序'}</button>
                 <button
                   className="btn btn-sm btn-quiet"
                   disabled={photos.length === 0} onClick={selectAll}
@@ -1505,7 +1528,7 @@ export default function App() {
                     disabled={busy || job.running || (photoTotal === 0 && selected.size === 0)}
                     onClick={() => setShowReviewMenu((v) => !v)}
                     title="批量 AI 点评（已点评的走缓存，不重复计费）"
-                  >✦ 一键 AI 点评<span className="caret">▾</span></button>
+                  ><Icon name="sparkle" size={14} /> 一键 AI 点评<Icon name="caret" size={13} /></button>
                   {showReviewMenu && (
                     <>
                       <div className="menu-backdrop" onClick={() => setShowReviewMenu(false)} />
@@ -1534,6 +1557,100 @@ export default function App() {
                 </span>
               </div>
             </div>
+
+            {showAdvanced && (
+              <div className="filter-bar filter-bar-advanced">
+                <div className="filter-group star-filter">
+                  <label className="field-label" style={{ margin: 0 }}>星级</label>
+                  <div className="star-chips">
+                    {[0, 1, 2, 3, 4, 5].map((n) => (
+                      <button
+                        key={n}
+                        className={`chip star-chip${filterStar === n ? ' is-on' : ''}`}
+                        aria-pressed={filterStar === n}
+                        title={n === 0 ? '不限星级' : `${starText(n)}（${n === 1 ? 0 : (n - 1) * 20 + 1}–${n * 20} 分）`}
+                        onClick={() => setFilterStar(n)}
+                      >{n === 0 ? '全部' : starText(n)}</button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="filter-group search-filter">
+                  <label className="field-label" style={{ margin: 0 }}>文件名</label>
+                  <div className="search-box">
+                    <span className="search-icon"><Icon name="search" size={15} /></span>
+                    <input
+                      className="path-input search-input" value={search}
+                      placeholder="输入文件名模糊搜索，如 DSC_9485"
+                      onChange={(e) => setSearch(e.target.value)}
+                      aria-label="按文件名搜索"
+                    />
+                    {search && (
+                      <button className="btn btn-sm btn-quiet" onClick={() => setSearch('')}>清除</button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="filter-group">
+                  <label className="field-label" style={{ margin: 0 }}>拍摄日期</label>
+                  <input
+                    className="path-input date-input" type="date" value={dateFrom}
+                    onChange={(e) => setDateFrom(e.target.value)}
+                    aria-label="开始日期"
+                  />
+                  <span className="date-sep">至</span>
+                  <input
+                    className="path-input date-input" type="date" value={dateTo}
+                    onChange={(e) => setDateTo(e.target.value)}
+                    aria-label="结束日期"
+                  />
+                  {(dateFrom || dateTo) && (
+                    <button className="btn btn-sm btn-quiet"
+                      onClick={() => { setDateFrom(''); setDateTo('') }}>清除</button>
+                  )}
+                </div>
+
+                <div className="filter-group format-group">
+                  <label className="field-label" style={{ margin: 0 }}>格式</label>
+                  <div className="format-menu">
+                    <button
+                      className="btn btn-sm format-trigger"
+                      onClick={() => setShowFormatMenu((v) => !v)}
+                    >{formatFilter
+                        ? formatFilter.split(',').map((f) => f.toUpperCase()).join(' / ')
+                        : '全部格式'}
+                      <Icon name="caret" size={13} /></button>
+                    {showFormatMenu && (
+                      <>
+                        <div className="menu-backdrop" onClick={() => setShowFormatMenu(false)} />
+                        <div className="format-pop">
+                          {FORMAT_OPTIONS.map((f) => {
+                            const list = formatFilter ? formatFilter.split(',') : []
+                            const on = list.includes(f.value)
+                            return (
+                              <label key={f.value} className="format-item">
+                                <input
+                                  type="checkbox" checked={on}
+                                  onChange={() => {
+                                    const next = on
+                                      ? list.filter((x) => x !== f.value)
+                                      : [...list, f.value]
+                                    setFormatFilter(next.join(','))
+                                  }}
+                                />
+                                <span>{f.label}</span>
+                              </label>
+                            )
+                          })}
+                          <button className="btn btn-sm btn-quiet format-clear"
+                            onClick={() => setFormatFilter('')}>全部格式</button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
 
             {photos.length === 0 ? (
               hasActiveFilter ? (
@@ -1612,15 +1729,17 @@ export default function App() {
                         title={p.favorite ? '取消收藏' : '收藏'}
                         aria-label={p.favorite ? '取消收藏' : '收藏'}
                         onClick={(e) => { e.stopPropagation(); toggleFavorite(p) }}
-                      >{p.favorite ? '♥' : '♡'}</button>
-                      <span className="photo-check">{selected.has(p.id) ? '✓' : ''}</span>
+                      ><Icon name={p.favorite ? 'heartFill' : 'heart'} size={16} /></button>
+                      <span className="photo-check">{selected.has(p.id) && <Icon name="check" size={13} />}</span>
                       {grouped && (
                         <button
                           className={`stack-flag${isOpen ? ' is-open' : ''}`}
                           title="展开相似组，选择导出哪一张"
                           onClick={(e) => { e.stopPropagation(); expandStack(p.group_id!) }}
-                        >☰ {stack.length} 张相似{isOpen ? ' ▴' : ' ▾'}</button>
+                        ><Icon name="stack" size={12} /> {stack.length} 张相似<Icon name="caret" size={12} className={isOpen ? 'flip' : ''} /></button>
                       )}
+                      {/* 底部遮罩：状态与分数收敛到同一层，避免四角元素互相打架 */}
+                      <span className="photo-scrim" />
                       <span className="photo-score">
                         {p.total != null ? (
                           <>
@@ -1650,7 +1769,7 @@ export default function App() {
                       <div className="stack-tray" onClick={(e) => e.stopPropagation()}>
                         <div className="stack-tray-head">
                           相似组 · {stack.length} 张（顶部为最高分）
-                          <button className="icon-btn" onClick={() => setExpandedStack(null)}>✕</button>
+                          <button className="icon-btn" onClick={() => setExpandedStack(null)} aria-label="收起相似组"><Icon name="close" size={14} /></button>
                         </div>
                         <div className="stack-tray-items">
                           {(stackMembers[p.group_id!] || stack).map((m) => (
@@ -1814,7 +1933,7 @@ export default function App() {
 
               {cfg?.copy_mode === 'move' && (
                 <div className="warn-strip" style={{ margin: '0 0 14px' }}>
-                  <span>⚠</span>
+                  <span className="warn-icon"><Icon name="warning" size={16} /></span>
                   <div><b>移动模式不可逆。</b>原图在复制校验通过后被移入 Windows 回收站，
                   可从回收站还原，但清空回收站后无法恢复。建议先用复制模式筛选。</div>
                 </div>
@@ -1842,7 +1961,7 @@ export default function App() {
             </div>
             <div className="export-card delete-card">
               <div className="warn-strip" style={{ margin: 0 }}>
-                <span>⚠</span>
+                <span className="warn-icon"><Icon name="warning" size={16} /></span>
                 <div><b>此操作永久删除磁盘文件，不进回收站，无法恢复。</b>范围与导出一致：按当前筛选条件或按勾选照片。请务必先「预览删除清单」核对。</div>
               </div>
               <div className="export-card-row">
@@ -1963,35 +2082,38 @@ export default function App() {
               <div className="insp-section">
                 <div className="insp-label">总分</div>
                 <div className="total-score">
-                  <span className="total-num">{detail.total != null ? Math.round(detail.total) : '—'}</span>
-                  <span className="total-den">/ 100</span>
-                  {detail.total != null && (
+                  <ScoreRing score={detail.total} />
+                  <div className="total-side">
                     <span className="total-stars" data-star={scoreToStar(detail.total)}>
-                      {starText(scoreToStar(detail.total))}
+                      {detail.total != null ? starText(scoreToStar(detail.total)) : '☆☆☆☆☆'}
                     </span>
-                  )}
-                  <span style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
-                    {detail.score_source === 'llm_blend' && (
-                      <span className="badge badge-accent" title="总分与四维已按大模型/本地权重融合">
-                        AI 参与评分
-                      </span>
-                    )}
-                    {detail.category && (
-                      <span className="badge badge-accent">
-                        {cfg?.categories[detail.category] || detail.category}
-                      </span>
-                    )}
-                  </span>
+                    <span className="total-den">满分 100</span>
+                    <span className="total-badges">
+                      {detail.score_source === 'llm_blend' && (
+                        <span className="badge badge-accent" title="总分与四维已按大模型/本地权重融合">
+                          <Icon name="sparkle" size={11} /> AI 参与评分
+                        </span>
+                      )}
+                      {detail.category && (
+                        <span className="badge badge-accent">
+                          {cfg?.categories[detail.category] || detail.category}
+                        </span>
+                      )}
+                    </span>
+                  </div>
                 </div>
               </div>
 
               <div className="insp-section">
-                <div className="insp-label">四维明细</div>
+                <div className="insp-label">四维明细 <span className="insp-label-note">低于 50 标橙 · 75 以上标绿</span></div>
+                {DIM_KEYS.every((k) => detail.dims[k] == null) ? (
+                  <div className="dims-empty">该照片由旧版评分生成，未保存四维明细。点击「重新评分」即可补全。</div>
+                ) : (
                 <div className="dims">
                   {DIM_KEYS.map((k) => {
                     const v = detail.dims[k] ?? 0
                     return (
-                      <div className="dim-row" key={k}>
+                      <div className="dim-row" key={k} data-tier={dimTier(v)}>
                         <span className="dim-name">{cfg?.dimensions[k] || k}</span>
                         <span className="dim-bar"><i style={{ width: `${Math.round(v * 100)}%` }} /></span>
                         <span className="dim-val">{Math.round(v * 100)}</span>
@@ -1999,6 +2121,7 @@ export default function App() {
                     )
                   })}
                 </div>
+                )}
                 {currentTemplate && (
                   <div className="weights" style={{ marginTop: 16, gridTemplateColumns: 'repeat(2,1fr)', gap: 12 }}>
                     {DIM_KEYS.map((k) => (
@@ -2190,7 +2313,7 @@ export default function App() {
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
               <span className="modal-title">导出清单预览</span>
-              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowExport(false)}>✕</button>
+              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowExport(false)} aria-label="关闭"><Icon name="close" size={15} /></button>
             </div>
             <div className="modal-body">
               <p className="hint">
@@ -2202,13 +2325,13 @@ export default function App() {
               </p>
               {rawSourceDir && plan.raw_missing.length > 0 && (
                 <div className="warn-strip" style={{ marginTop: 0, marginBottom: 12 }}>
-                  <span>⚠</span>
+                  <span className="warn-icon"><Icon name="warning" size={16} /></span>
                   <div><b>{plan.raw_missing.length} 张照片未找到同名底片</b>（不影响照片导出）。</div>
                 </div>
               )}
               {plan.conflicts.length > 0 && (
                 <div className="warn-strip" style={{ marginTop: 0, marginBottom: 16 }}>
-                  <span>⚠</span>
+                  <span className="warn-icon"><Icon name="warning" size={16} /></span>
                   <div><b>{plan.conflicts.length} 个同名文件</b>将被自动加后缀保存，不会覆盖已有文件。</div>
                 </div>
               )}
@@ -2258,16 +2381,16 @@ export default function App() {
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
               <span className="modal-title">确认物理删除</span>
-              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowDelete(false)}>✕</button>
+              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowDelete(false)} aria-label="关闭"><Icon name="close" size={15} /></button>
             </div>
             <div className="modal-body">
               <div className="warn-strip" style={{ marginTop: 0 }}>
-                <span>⚠</span>
+                <span className="warn-icon"><Icon name="warning" size={16} /></span>
                 <div><b>即将永久删除 {deletePlan.count} 张照片{deletePlan.raw_count > 0 ? ` 和 ${deletePlan.raw_count} 张 RAW 底片` : ''}（{deletePlan.total_size_mb} MB）。</b>不进回收站，无法恢复。</div>
               </div>
               {deletePlan.raw_missing.length > 0 && (
                 <div className="warn-strip" style={{ marginTop: 0 }}>
-                  <span>⚠</span>
+                  <span className="warn-icon"><Icon name="warning" size={16} /></span>
                   <div>{deletePlan.raw_missing.length} 张照片未匹配到底片，将只删除照片。</div>
                 </div>
               )}
@@ -2310,7 +2433,7 @@ export default function App() {
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
               <span className="modal-title">一键 AI 点评</span>
-              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowBatchReview(false)}>✕</button>
+              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowBatchReview(false)} aria-label="关闭"><Icon name="close" size={15} /></button>
             </div>
             <div className="modal-body">
               <div className="warn-strip">
@@ -2338,7 +2461,7 @@ export default function App() {
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
               <span className="modal-title">大模型设置</span>
-              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowLlm(false)}>✕</button>
+              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowLlm(false)} aria-label="关闭"><Icon name="close" size={15} /></button>
             </div>
             <div className="modal-body">
               <div style={{ marginBottom: 20 }}>
@@ -2542,7 +2665,7 @@ export default function App() {
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
               <span className="modal-title">评分模式</span>
-              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowScoring(false)}>✕</button>
+              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowScoring(false)} aria-label="关闭"><Icon name="close" size={15} /></button>
             </div>
             <div className="modal-body">
               <div style={{ marginBottom: 22 }}>
@@ -2647,7 +2770,7 @@ export default function App() {
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
               <span className="modal-title">设计规范速查</span>
-              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowSpec(false)}>✕</button>
+              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowSpec(false)} aria-label="关闭"><Icon name="close" size={15} /></button>
             </div>
             <div className="modal-body">
               <div style={{ display: 'grid', gap: 20 }}>
@@ -2729,7 +2852,7 @@ export default function App() {
           <div className="modal info-modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
               <h3 className="modal-title">图片详细信息</h3>
-              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowInfo(false)}>✕</button>
+              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowInfo(false)} aria-label="关闭"><Icon name="close" size={15} /></button>
             </div>
             <div className="info-body">
               <div className="info-preview">
@@ -2813,7 +2936,7 @@ export default function App() {
                 disabled={!lbPhoto}
                 onClick={() => lbPhoto && toggleFavorite(lbPhoto)}
                 title={lbPhoto?.favorite ? '取消收藏' : '收藏这张'}
-              >{lbPhoto?.favorite ? '★ 已收藏' : '☆ 收藏'}</button>
+              ><Icon name={lbPhoto?.favorite ? 'heartFill' : 'heart'} size={14} /> {lbPhoto?.favorite ? '已收藏' : '收藏'}</button>
               <button
                 className="lb-tool lb-delete"
                 disabled={!lbPhoto}
@@ -2822,11 +2945,11 @@ export default function App() {
               >删除</button>
             </div>
             <div className="lightbox-actions">
-              <button onClick={() => zoomAt(1 / 1.2)} title="缩小">−</button>
+              <button onClick={() => zoomAt(1 / 1.2)} title="缩小" aria-label="缩小"><Icon name="zoomOut" size={16} /></button>
               <span className="lightbox-zoom">{Math.round(lightboxZoom * 100)}%</span>
-              <button onClick={() => zoomAt(1.2)} title="放大">+</button>
-              {lightboxZoom !== 1 && <button onClick={resetView} title="还原 (0)">⤢</button>}
-              <button onClick={() => setLightboxId(null)} title="关闭 ESC">✕</button>
+              <button onClick={() => zoomAt(1.2)} title="放大" aria-label="放大"><Icon name="zoomIn" size={16} /></button>
+              {lightboxZoom !== 1 && <button onClick={resetView} title="还原 (0)" aria-label="还原"><Icon name="reset" size={16} /></button>}
+              <button onClick={() => setLightboxId(null)} title="关闭 ESC" aria-label="关闭"><Icon name="close" size={16} /></button>
             </div>
           </div>
           <div
@@ -2845,7 +2968,7 @@ export default function App() {
             onMouseUp={() => { dragRef.current = null }}
             onMouseLeave={() => { dragRef.current = null }}
           >
-            <button className="lightbox-nav prev" onClick={() => stepLightbox(-1)} disabled={photos.length < 2} title="上一张 ←">‹</button>
+            <button className="lightbox-nav prev" onClick={() => stepLightbox(-1)} disabled={photos.length < 2} title="上一张 ←" aria-label="上一张"><Icon name="chevronLeft" size={26} /></button>
             <img
               src={`/api/preview/${lightboxId}`}
               alt="原图预览"
@@ -2854,7 +2977,7 @@ export default function App() {
               onDoubleClick={(e) => { e.stopPropagation(); resetView() }}
               draggable={false}
             />
-            <button className="lightbox-nav next" onClick={() => stepLightbox(1)} disabled={photos.length < 2} title="下一张 →">›</button>
+            <button className="lightbox-nav next" onClick={() => stepLightbox(1)} disabled={photos.length < 2} title="下一张 →" aria-label="下一张"><Icon name="chevronRight" size={26} /></button>
           </div>
           <div className="lightbox-hint" onClick={(e) => e.stopPropagation()}>
             滚轮缩放 · 放大后拖动 · 双击还原 · ESC 关闭 · ← → 切换
