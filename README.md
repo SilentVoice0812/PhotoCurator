@@ -1,6 +1,6 @@
 # PhotoCurator
 
-Windows 桌面端 **照片评分 · 分类 · 点评 · 筛选导出** 工具。
+Windows / macOS 桌面端 **照片评分 · 分类 · 点评 · 筛选导出** 工具。
 
 按照片题材自动选择评分体系，用本地可解释算法给出多维度分数与扣分原因，
 可选调用 MiniMax 大模型做语义点评与参数级后期建议，最后安全地把入选照片
@@ -30,24 +30,36 @@ flowchart TD
 
 ### 下载预编译版（推荐，无需部署环境）
 
-不想装 Python / Node 的普通用户直接用 Windows 桌面版：
+不想装 Python / Node 的普通用户直接用桌面版：打开
+[GitHub Releases 最新版](https://github.com/SilentVoice0812/PhotoCurator/releases/latest)，按系统选一个：
 
-1. 打开 [GitHub Releases 最新版](https://github.com/SilentVoice0812/PhotoCurator/releases/latest)，
-   下载 `PhotoCurator_v0.1.8_Windows_x64.zip`（v0.1.8 可直接下载：
-   [安装包](https://github.com/SilentVoice0812/PhotoCurator/releases/download/v0.1.8/PhotoCurator_v0.1.8_Windows_x64.zip)）。
-2. **先把整个 zip 解压**，再进入解压出的 `PhotoCurator` 文件夹，双击 `PhotoCurator.exe`。
-3. 不要单独把 `PhotoCurator.exe` 拷走用：同目录的 `_internal/` 里有程序运行时和前端页面，缺了打不开。
-4. 数据存在 `~/.photocurator/`，与 exe 位置无关；卸载时直接删解压目录即可，照片和评分不会丢。
+| 系统 | 架构 | 下载（v0.1.8） |
+|---|---|---|
+| Windows 10/11 | x64 | `PhotoCurator_v0.1.8_Windows_x64.zip`（[直链](https://github.com/SilentVoice0812/PhotoCurator/releases/download/v0.1.8/PhotoCurator_v0.1.8_Windows_x64.zip)） |
+| macOS | Apple Silicon（M1/M2/M3/M4） | `PhotoCurator_macOS_arm64.dmg`（[直链](https://github.com/SilentVoice0812/PhotoCurator/releases/download/v0.1.8/PhotoCurator_macOS_arm64.dmg)）或同名 `.zip` |
+| macOS | Intel | `PhotoCurator_macOS_x86_64.dmg`（[直链](https://github.com/SilentVoice0812/PhotoCurator/releases/download/v0.1.8/PhotoCurator_macOS_x86_64.dmg)）或同名 `.zip` |
+
+macOS 不确定芯片：点左上角苹果菜单 →「关于本机」，Apple Silicon 选 `arm64`，Intel 选 `x86_64`；不要用 Rosetta 跨架构运行，选对应版本即可。
+
+- **Windows**：先解压整个 zip，再进入 `PhotoCurator` 文件夹双击 `PhotoCurator.exe`。
+  不要单独把 exe 拷走用：同目录的 `_internal/` 里有运行时和前端页面，缺了打不开。
+- **macOS**：双击 dmg，把 `PhotoCurator.app` 拖进「应用程序」；用 zip 则解压后双击 `PhotoCurator.app`。
+  安装包**未签名**，首次打开可能被 Gatekeeper 拦：右键点应用 →「打开」→ 再点「打开」；
+  或终端执行 `xattr -dr com.apple.quarantine /Applications/PhotoCurator.app` 后正常打开。
+
+数据存在 `~/.photocurator/`，与安装位置无关；卸载直接删应用/解压目录即可，照片和评分不会丢。
 
 说明：
 
-- 支持 Windows 10/11 x64；依赖 WebView2（Win11 / 装了 Edge 的 Win10 通常已自带）。
+- Windows 10/11 x64 依赖 WebView2（Win11 / 装了 Edge 的 Win10 通常已自带）。
   若首次启动提示缺少 WebView2，安装 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) 后重试。
+- macOS 版基于 macOS 15 SDK 构建，使用系统 WKWebView，不需要额外运行时。
 - 默认**完全离线可用**：本地评分、分类、去重、导出不需要联网，也不需要 API Key。
 - AI 点评与 pyiqa 学术画质模型是**可选增强**：在设置里填 MiniMax 兼容的 `base_url` / `api_key` / `model` 才启用 AI；
   pyiqa（MUSIQ / CLIP-IQA+）可在设置里一键下载，失败会自动降级为本地算法分，不影响主流程。
-- 校验完整性（可选）：`certutil -hashfile PhotoCurator_v0.1.8_Windows_x64.zip SHA256`，
-  结果与 Release 页的 `.sha256` 文件一致即可。
+  macOS 上使用 pyiqa 需要本机有 Python 3，可用环境变量 `PHOTOCURATOR_PYTHON=/path/to/python3` 指定解释器。
+- 校验完整性（可选）：Windows 用 `certutil -hashfile PhotoCurator_v0.1.8_Windows_x64.zip SHA256`，
+  macOS 用 `shasum -a 256 PhotoCurator_macOS_arm64.dmg`；结果与 Release 页对应 `.sha256` 文件一致即可。
 
 需要改代码或跑 CLI 时再按下面的源码方式准备环境。
 
@@ -417,7 +429,7 @@ photo-curator/
 | P7 打包交付 | 纯净机器双击运行 | ✅ PyInstaller onedir，exe 启动实测通过（API + 静态资源 200） |
 | P8 评分链路优化 | 大库评分可流畅交互 | ✅ 指标读取提速 4.2x、评分写回提速 7.7x；292 项测试通过 |
 
-### Windows 桌面版打包
+### 桌面版打包（Windows / macOS）
 
 ```bash
 pip install pyinstaller pywebview
@@ -433,10 +445,15 @@ pyinstaller photocurator.spec --noconfirm --clean \
 # 产物：dist_v19/PhotoCurator/PhotoCurator.exe
 ```
 
-GitHub Releases 的 `v0.1.8` 预编译包就是由 `dist_v19/PhotoCurator/` 压缩生成的，
+GitHub Releases 的 Windows `v0.1.8` 预编译包就是由 `dist_v19/PhotoCurator/` 压缩生成的，
 前端 `web/dist` 在打包前已构建，包内页面哈希与源码构建产物一致。
 
-- onedir 布局，`PhotoCurator.exe` 约 13 MB、整个目录约 210 MB（主要是 OpenCV/NumPy 运行时），无需安装 Python。
+macOS 不能从 Windows 交叉编译，因此改用 GitHub Actions：`.github/workflows/build-macos.yml`
+在 `macos-15-intel` 与 `macos-15`（Apple Silicon）runner 上构建 `PhotoCurator.app`，
+再生成 dmg / zip 并上传到同一个 `v0.1.8` Release。需要重出包时在 Actions 页手动点 **Run workflow**。
+
+- onedir 布局：Windows 的 `PhotoCurator.exe` 约 13 MB、整个目录约 210 MB；macOS 产出 `PhotoCurator.app`，
+  dmg 约 70~97 MB（主要是 OpenCV/NumPy 运行时），都不需要用户安装 Python。
 - 排除了 `torch` / `open_clip` / `pyiqa` / `onnxruntime` / `rembg`（约 2 GB）——它们是可选模型层，
   代码里惰性导入，缺失时自动降级，主流程不受影响。
 - **例外**：YuNet 人脸检测模型（228KB ONNX）随包分发，所以 P0 的人像构图 + 闭眼检测在桌面版直接生效；
