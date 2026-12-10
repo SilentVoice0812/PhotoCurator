@@ -1349,6 +1349,8 @@ def _photo_brief(r) -> dict[str, Any]:
         "name": Path(r["rel_path"]).name,
         # v=2 让升级前缓存的 404 失效，按需生成的缩略图立即可见
         "thumb_url": f"/api/thumb/{r['id']}?v=2",
+        # 原图可能已被移动/删除：列表阶段就标记出来，避免详情面板打开成黑块
+        "source_missing": bool(r["path"]) and not Path(r["path"]).exists() if "path" in r.keys() else False,
         "width": r["width"],
         "height": r["height"],
         "format": r["format"],

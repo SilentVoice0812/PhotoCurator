@@ -7,6 +7,8 @@ export interface PhotoBrief {
   rel_path: string
   name: string
   thumb_url: string
+  /** 原图已被移动/删除时为真：只能显示缓存缩略图，详情大图会回退 */
+  source_missing: boolean
   width: number | null
   height: number | null
   format: string | null

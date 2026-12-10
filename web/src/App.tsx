@@ -163,6 +163,9 @@ export default function App() {
   const [photoTotal, setPhotoTotal] = useState(0)
   const [catCounts, setCatCounts] = useState<Record<string, number>>({})
   const [detail, setDetail] = useState<PhotoDetail | null>(null)
+  // 原图预览失败时回退到缓存缩略图，并给出明确提示（不再是黑块/碎图）
+  const [previewFallback, setPreviewFallback] = useState(false)
+  const inspectorRef = useRef<HTMLElement | null>(null)
   // 视图：默认「历史评分」（全库已评分），扫描后切到 source，可切到收藏
   const [view, setView] = useState<'source' | 'history' | 'favorite'>('history')
   const [histStats, setHistStats] = useState<{ scored: number; favorite: number }>({ scored: 0, favorite: 0 })
@@ -503,18 +506,28 @@ export default function App() {
     wasRunning.current = job.running
   }, [job.running, job.stage, job.done, job.detail, refreshPhotos, refreshPhotosThrottled, notify])
 
+  /** 统一落详情：同步分数到列表，避免同名照片切来切去时卡片与面板各显示一个分数。 */
+  const applyDetail = useCallback((d: PhotoDetail) => {
+    setDetail(d)
+    setScoreOverride(d.total != null ? String(Math.round(d.total)) : '')
+    setPreviewFallback(false)
+    setPhotos((prev) => prev.map((p) => p.id === d.id ? {
+      ...p, total: d.total, dims: d.dims, category: d.category,
+      favorite: d.favorite, decision: d.decision,
+    } : p))
+  }, [])
+
   // 详情面板跟随「最后勾选的一张」；取消勾选后回退到上一个勾选的
   useEffect(() => {
+    setPreviewFallback(false)
+    if (inspectorRef.current) inspectorRef.current.scrollTop = 0
     if (activeId == null) { setDetail(null); return }
     let alive = true
     api.getPhoto(activeId).then((d) => {
-      if (alive) {
-        setDetail(d)
-        setScoreOverride(d.total != null ? String(Math.round(d.total)) : '')
-      }
+      if (alive) applyDetail(d)
     }).catch(() => { if (alive) setDetail(null) })
     return () => { alive = false }
-  }, [activeId])
+  }, [activeId, applyDetail])
 
   // 点评计时：让「已等待 N 秒」实时跳动，用户能看到程序还活着
   useEffect(() => {
@@ -525,14 +538,13 @@ export default function App() {
     return () => window.clearInterval(t)
   }, [reviewing])
 
-  // 手动覆写后刷新
+  // 手动覆写 / 单张点评后刷新
   const reloadDetail = useCallback(async () => {
     if (activeId == null) return
     const d = await api.getPhoto(activeId)
-    setDetail(d)
-    setScoreOverride(d.total != null ? String(Math.round(d.total)) : '')
+    applyDetail(d)
     refreshPhotos()
-  }, [activeId, refreshPhotos])
+  }, [activeId, applyDetail, refreshPhotos])
 
   const toggleSelect = (id: number) => {
     setSelected((prev) => {
@@ -625,7 +637,7 @@ export default function App() {
       return next
     })
     setActiveId(member.id)
-    api.getPhoto(member.id).then(setDetail).catch(() => {})
+    api.getPhoto(member.id).then(applyDetail).catch(() => {})
     setExportMode('selected')
     notify(`已选择 ${member.name} 作为该组导出代表`)
   }
@@ -634,7 +646,7 @@ export default function App() {
   const openInfo = (photo: PhotoBrief) => {
     setCtxMenu(null)
     setActiveId(photo.id)
-    api.getPhoto(photo.id).then(setDetail).catch((e) => notify(String(e), 'error'))
+    api.getPhoto(photo.id).then(applyDetail).catch((e) => notify(String(e), 'error'))
     setShowInfo(true)
   }
 
@@ -1757,6 +1769,9 @@ export default function App() {
                     <div className="photo-meta">
                       <div className="photo-name" title={p.rel_path}>{p.name}</div>
                       <div className="photo-sub">
+                        {p.source_missing && (
+                          <span className="badge badge-warn" title="原图已被移动或删除，详情大图会显示缓存缩略图">原图缺失</span>
+                        )}
                         {p.category && (
                           <span className="badge badge-accent">
                             {cfg?.categories[p.category] || p.category}
@@ -2024,20 +2039,34 @@ export default function App() {
         </main>
 
         {/* ============ inspector ============ */}
-        <aside className="inspector">
+        <aside className="inspector" ref={inspectorRef}>
           {!detail ? (
             <div className="empty">
               选中左侧任意照片<br />查看四维明细、扣分原因与后期建议
             </div>
           ) : (
             <>
-              <div className="insp-preview">
-                <img src={`/api/preview/${detail.id}`} alt={detail.rel_path} />
+              <div className="insp-preview" data-fallback={previewFallback || undefined}>
+                <img
+                  key={`${detail.id}-${previewFallback ? 'thumb' : 'full'}`}
+                  src={`/api/${previewFallback ? 'thumb' : 'preview'}/${detail.id}`}
+                  alt={detail.rel_path}
+                  onError={() => setPreviewFallback(true)}
+                />
+                {previewFallback && (
+                  <div className="preview-fallback">
+                    <Icon name="warning" size={13} /> 原图缺失或无法解码，当前显示缓存缩略图
+                    <button className="btn btn-sm" onClick={() => setPreviewFallback(false)}>重试原图</button>
+                  </div>
+                )}
               </div>
               <div className="insp-head">
-                <div className="insp-title">{detail.rel_path.split(/[\\/]/).pop()}</div>
-                <div className="insp-sub">
-                  {detail.width}×{detail.height} · {detail.format?.toUpperCase()}
+                <div className="insp-title">
+                  {detail.rel_path.split(/[\\/]/).pop()}
+                  <span className="insp-id" title="记录 ID：同名文件可能来自不同目录，是不同照片">#{detail.id}</span>
+                </div>
+                <div className="insp-sub" title={detail.rel_path}>
+                  <span className="insp-relpath">{detail.rel_path}</span> · {detail.width}×{detail.height} · {detail.format?.toUpperCase()}
                   {detail.exif.camera ? ` · ${detail.exif.camera}` : ''}
                   {detail.exif.focal_length ? ` · ${detail.exif.focal_length}mm` : ''}
                 </div>

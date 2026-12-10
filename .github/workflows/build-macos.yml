@@ -84,11 +84,11 @@ jobs:
             PhotoCurator_macOS_${{ matrix.arch }}.zip.sha256
             PhotoCurator_macOS_${{ matrix.arch }}.dmg.sha256
 
-      - name: Upload to Release v0.1.8
+      - name: Upload to Release v0.1.9
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload v0.1.8 \
+          gh release upload v0.1.9 \
             "PhotoCurator_macOS_${{ matrix.arch }}.zip" \
             "PhotoCurator_macOS_${{ matrix.arch }}.zip.sha256" \
             "PhotoCurator_macOS_${{ matrix.arch }}.dmg" \
