@@ -769,6 +769,30 @@ class Database:
             payload,
         )
 
+    def set_group_best(self, group_id: str, photo_id: int) -> bool:
+        """把相似组内某张设为代表（置顶）。
+
+        先清掉同组其它成员的标志，再把目标置 1，两步放在同一事务里，
+        避免中途失败时出现「两张都顶」或「一张都没顶」。
+        返回 False 表示这张照片不在该组（或没有评分记录），调用方按 404 处理。
+        """
+        member = self.query_one(
+            "SELECT 1 FROM group_members WHERE group_id=? AND photo_id=?",
+            (group_id, photo_id),
+        )
+        if member is None:
+            return False
+        with self.transaction():
+            self.execute(
+                "UPDATE assessments SET is_group_best=0 WHERE group_id=? AND is_group_best<>0",
+                (group_id,),
+            )
+            cur = self.execute(
+                "UPDATE assessments SET is_group_best=1 WHERE photo_id=?",
+                (photo_id,),
+            )
+        return bool(cur.rowcount > 0)
+
     def set_classification(
         self, photo_id: int, categories: list[tuple[str, float]], version: str = "v1"
     ) -> None:

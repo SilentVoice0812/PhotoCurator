@@ -33,11 +33,11 @@ flowchart TD
 不想装 Python / Node 的普通用户直接用桌面版：打开
 [GitHub Releases 最新版](https://github.com/SilentVoice0812/PhotoCurator/releases/latest)，按系统选一个：
 
-| 系统 | 架构 | 下载（v0.1.9） |
+| 系统 | 架构 | 下载（v0.1.10） |
 |---|---|---|
-| Windows 10/11 | x64 | `PhotoCurator_v0.1.9_Windows_x64.zip`（[直链](https://github.com/SilentVoice0812/PhotoCurator/releases/download/v0.1.9/PhotoCurator_v0.1.9_Windows_x64.zip)） |
-| macOS | Apple Silicon（M1/M2/M3/M4） | `PhotoCurator_macOS_arm64.dmg`（[直链](https://github.com/SilentVoice0812/PhotoCurator/releases/download/v0.1.9/PhotoCurator_macOS_arm64.dmg)）或同名 `.zip` |
-| macOS | Intel | `PhotoCurator_macOS_x86_64.dmg`（[直链](https://github.com/SilentVoice0812/PhotoCurator/releases/download/v0.1.9/PhotoCurator_macOS_x86_64.dmg)）或同名 `.zip` |
+| Windows 10/11 | x64 | `PhotoCurator_v0.1.10_Windows_x64.zip`（[直链](https://github.com/SilentVoice0812/PhotoCurator/releases/download/v0.1.10/PhotoCurator_v0.1.10_Windows_x64.zip)） |
+| macOS | Apple Silicon（M1/M2/M3/M4） | `PhotoCurator_macOS_arm64.dmg`（[直链](https://github.com/SilentVoice0812/PhotoCurator/releases/download/v0.1.10/PhotoCurator_macOS_arm64.dmg)）或同名 `.zip` |
+| macOS | Intel | `PhotoCurator_macOS_x86_64.dmg`（[直链](https://github.com/SilentVoice0812/PhotoCurator/releases/download/v0.1.10/PhotoCurator_macOS_x86_64.dmg)）或同名 `.zip` |
 
 macOS 不确定芯片：点左上角苹果菜单 →「关于本机」，Apple Silicon 选 `arm64`，Intel 选 `x86_64`；不要用 Rosetta 跨架构运行，选对应版本即可。
 
@@ -54,11 +54,13 @@ macOS 不确定芯片：点左上角苹果菜单 →「关于本机」，Apple S
 - Windows 10/11 x64 依赖 WebView2（Win11 / 装了 Edge 的 Win10 通常已自带）。
   若首次启动提示缺少 WebView2，安装 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) 后重试。
 - macOS 版基于 macOS 15 SDK 构建，使用系统 WKWebView，不需要额外运行时。
+- 缩略图列表以**真实文件为准**：原图被删除/移走后该记录自动从列表和相似组展开区消失，不会留下黑块（评分记录仍保留在历史库里，需要排错时可用 `/api/photos?include_missing=true` 查看）。
+- 相似组展开后点击某张缩略图 = **置顶为该组代表**（顶部显示「顶」），同时自动作为导出候选；置顶结果会保存，重开仍在。
 - 默认**完全离线可用**：本地评分、分类、去重、导出不需要联网，也不需要 API Key。
 - AI 点评与 pyiqa 学术画质模型是**可选增强**：在设置里填 MiniMax 兼容的 `base_url` / `api_key` / `model` 才启用 AI；
   pyiqa（MUSIQ / CLIP-IQA+）可在设置里一键下载，失败会自动降级为本地算法分，不影响主流程。
   macOS 上使用 pyiqa 需要本机有 Python 3，可用环境变量 `PHOTOCURATOR_PYTHON=/path/to/python3` 指定解释器。
-- 校验完整性（可选）：Windows 用 `certutil -hashfile PhotoCurator_v0.1.9_Windows_x64.zip SHA256`，
+- 校验完整性（可选）：Windows 用 `certutil -hashfile PhotoCurator_v0.1.10_Windows_x64.zip SHA256`，
   macOS 用 `shasum -a 256 PhotoCurator_macOS_arm64.dmg`；结果与 Release 页对应 `.sha256` 文件一致即可。
 
 需要改代码或跑 CLI 时再按下面的源码方式准备环境。
@@ -441,16 +443,16 @@ pyinstaller photocurator.spec --noconfirm --clean
 
 ```bash
 pyinstaller photocurator.spec --noconfirm --clean \
-  --distpath dist_v20 --workpath build_v19
-# 产物：dist_v20/PhotoCurator/PhotoCurator.exe
+  --distpath dist_v21 --workpath build_v19
+# 产物：dist_v21/PhotoCurator/PhotoCurator.exe
 ```
 
-GitHub Releases 的 Windows `v0.1.9` 预编译包就是由 `dist_v20/PhotoCurator/` 压缩生成的，
+GitHub Releases 的 Windows `v0.1.10` 预编译包就是由 `dist_v21/PhotoCurator/` 压缩生成的，
 前端 `web/dist` 在打包前已构建，包内页面哈希与源码构建产物一致。
 
 macOS 不能从 Windows 交叉编译，因此改用 GitHub Actions：`.github/workflows/build-macos.yml`
 在 `macos-15-intel` 与 `macos-15`（Apple Silicon）runner 上构建 `PhotoCurator.app`，
-再生成 dmg / zip 并上传到同一个 `v0.1.9` Release。需要重出包时在 Actions 页手动点 **Run workflow**。
+再生成 dmg / zip 并上传到同一个 `v0.1.10` Release。需要重出包时在 Actions 页手动点 **Run workflow**。
 
 - onedir 布局：Windows 的 `PhotoCurator.exe` 约 13 MB、整个目录约 210 MB；macOS 产出 `PhotoCurator.app`，
   dmg 约 70~97 MB（主要是 OpenCV/NumPy 运行时），都不需要用户安装 Python。

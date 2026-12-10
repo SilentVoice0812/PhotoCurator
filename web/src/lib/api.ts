@@ -303,6 +303,12 @@ export const api = {
   getGroup: (groupId: string) =>
     req<{ group_id: string; count: number; members: PhotoBrief[] }>(`/api/group/${encodeURIComponent(groupId)}`),
 
+  setGroupBest: (groupId: string, photoId: number) =>
+    req<{ ok: boolean; group_id: string; photo_id: number }>(
+      `/api/group/${encodeURIComponent(groupId)}/best`, {
+        method: 'POST', body: JSON.stringify({ photo_id: photoId }),
+      }),
+
   categoryCounts: (scope?: string) =>
     req<Record<string, number>>(`/api/category-counts${scope ? `?scope=${scope}` : ''}`),
 

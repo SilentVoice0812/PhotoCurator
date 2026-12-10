@@ -625,8 +625,9 @@ export default function App() {
     }
   }
 
-  // 堆叠中选择某张作为导出代表：勾选它并取消同组其它成员的勾选
-  const chooseStackMember = (groupId: string, member: PhotoBrief) => {
+  // 堆叠中选择某张作为组内代表：持久化置顶（is_group_best）+ 勾选为导出候选。
+  // 只改勾选不会移动顶部卡片，用户看到的就是「点了没反应」，所以这里必须写库并刷新列表。
+  const chooseStackMember = async (groupId: string, member: PhotoBrief) => {
     const ids = new Set((stackMembers[groupId] || []).map((m) => m.id))
     ids.add(member.id)
     setSelected((prev) => {
@@ -639,7 +640,21 @@ export default function App() {
     setActiveId(member.id)
     api.getPhoto(member.id).then(applyDetail).catch(() => {})
     setExportMode('selected')
-    notify(`已选择 ${member.name} 作为该组导出代表`)
+    try {
+      await api.setGroupBest(groupId, member.id)
+      // 本地即时更新，避免等轮询才看到「顶」换位置
+      const mark = (p: PhotoBrief) => p.group_id === groupId
+        ? { ...p, is_group_best: p.id === member.id ? 1 : 0 }
+        : p
+      setPhotos((prev) => prev.map(mark))
+      setStackMembers((prev) => ({
+        ...prev,
+        [groupId]: (prev[groupId] || []).map(mark),
+      }))
+      notify(`已将 ${member.name} 设为该组代表并置顶`)
+    } catch (e) {
+      notify(`置顶失败：${String(e)}`, 'error')
+    }
   }
 
   // 右键菜单：查看详细信息（用已有 activeId 详情数据，未选中时先选中）
@@ -1783,7 +1798,7 @@ export default function App() {
                     {isOpen && (
                       <div className="stack-tray" onClick={(e) => e.stopPropagation()}>
                         <div className="stack-tray-head">
-                          相似组 · {stack.length} 张（顶部为最高分）
+                          相似组 · {stack.length} 张（点击缩略图可置顶）
                           <button className="icon-btn" onClick={() => setExpandedStack(null)} aria-label="收起相似组"><Icon name="close" size={14} /></button>
                         </div>
                         <div className="stack-tray-items">
@@ -1804,7 +1819,7 @@ export default function App() {
                             </button>
                           ))}
                         </div>
-                        <div className="stack-tray-foot">点击某张设为该组导出代表</div>
+                        <div className="stack-tray-foot">点击某张：置顶为该组代表并作为导出候选</div>
                       </div>
                     )}
                   </article>
