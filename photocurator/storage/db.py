@@ -55,6 +55,21 @@ def score_status_sql(status: str | None, alias: str = "a") -> tuple[str, list[An
         [],
     )
 
+def _file_exists(path: str | None) -> int:
+    """SQL 自定义函数：原图是否仍存在于磁盘上。
+
+    注册为 ``file_exists(path)``，让「原图是否缺失」能直接进 SQL 的
+    WHERE / COUNT / 子查询，列表总数、分组数量与筛选条件用同一口径，
+    不会出现「角标写 2 张、点开只有 1 张」的不一致。
+    """
+    if not path:
+        return 0
+    try:
+        return 1 if Path(path).exists() else 0
+    except OSError:
+        return 0
+
+
 # photos 表列（迁移重建时复用，务必与 _SCHEMA 保持一致）
 _PHOTO_COLS = (
     "id", "path", "rel_path", "source_root", "size_bytes", "mtime", "sha256",
@@ -257,6 +272,10 @@ class Database:
             c.execute("PRAGMA synchronous=NORMAL")
             c.execute("PRAGMA foreign_keys=ON")
             c.execute("PRAGMA busy_timeout=30000")
+            # 自定义函数：判断原图是否仍在磁盘上。
+            # 注册成 SQL 函数而不是在 Python 里过滤，是为了让「原图是否缺失」
+            # 这个条件能直接进 WHERE / COUNT，让分组数量、总数统计与列表口径一致。
+            c.create_function("file_exists", 1, _file_exists, deterministic=True)
             self._local.conn = c
         return c
 

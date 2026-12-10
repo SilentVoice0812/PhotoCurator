@@ -69,3 +69,20 @@ def test_missing_source_hidden_by_default(tmp_path: Path) -> None:
     with client:
         members = client.get("/api/group/g3").json()["members"]
     assert all(m["id"] != gone for m in members)
+
+
+def test_group_size_matches_visible_members(tmp_path: Path) -> None:
+    """角标上的「N 张相似」必须等于展开后实际能看到的张数。"""
+    client, db, root = _client_and_db(tmp_path)
+    keep = _seed(db, root, "keep.jpg", group_id="g4", best=1)
+    gone = _seed(db, root, "gone.jpg", group_id="g4", best=0)
+    (root / "gone.jpg").unlink()
+
+    with client:
+        items = client.get("/api/photos").json()["items"]
+        group_sizes = {i["id"]: i["group_size"] for i in items}
+        members = client.get("/api/group/g4").json()
+
+    assert group_sizes[keep] == 1          # 只剩 1 张可见，角标写 1
+    assert members["count"] == 1
+    assert all(m["id"] != gone for m in members["members"])

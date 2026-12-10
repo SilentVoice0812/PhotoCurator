@@ -785,80 +785,48 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         clause = (" WHERE " + " AND ".join(where)) if where else ""
         # 原图是否还在以真实文件系统为准：默认隐藏已删除/移走的记录，
         # 避免缩略图位被黑块占位；include_missing=true 供排错/历史查看。
-        # 先只取 id+path 做存在性判断（不加载 dims/reasons 等大字段），
-        # 再按分页 id 回表取完整行，保持大库下分页查询依然轻量。
+        # file_exists() 是注册进 SQLite 的自定义函数，条件直接进 SQL，
+        # 因此 COUNT、分组数量、列表行用的是同一套口径，不会出现
+        # 「角标写 2 张、点开只有 1 张」。
         if not include_missing:
-            id_rows = state.db.query(
-                f"SELECT p.id, p.path FROM photos p "
-                f"LEFT JOIN assessments a ON a.photo_id=p.id "
-                f"LEFT JOIN overrides o ON o.photo_id=p.id{clause} "
-                f"ORDER BY {order_by}",
-                params,
-            )
-            visible_ids = [
-                int(r["id"]) for r in id_rows
-                if r["path"] and Path(r["path"]).exists()
-            ]
-            total = len(visible_ids)
-            page_ids = visible_ids[max(0, offset):max(0, offset) + max(1, limit)]
-            if page_ids:
-                holes = ",".join("?" for _ in page_ids)
-                page_clause = f"{clause} AND" if clause else " WHERE "
-                rows = state.db.query(
-                    f"""
-                    SELECT p.id, p.path, p.rel_path, p.thumb_path, p.width, p.height, p.format,
-                           p.size_bytes, p.taken_at, p.camera, p.iso, p.aperture, p.shutter, p.focal_length,
-                           a.total, a.dims, a.category, a.reasons, a.group_id, a.is_group_best,
-                           a.updated_at AS scored_at,
-                           p.favorite, o.decision, o.category AS ov_category, o.note,
-                           COALESCE(gm.cnt, 0) AS group_size
-                    FROM photos p
-                    LEFT JOIN assessments a ON a.photo_id=p.id
-                    LEFT JOIN overrides o ON o.photo_id=p.id
-                    LEFT JOIN (
-                        SELECT m.photo_id, g.cnt
-                        FROM group_members m
-                        JOIN (
-                            SELECT group_id, COUNT(*) AS cnt
-                            FROM group_members GROUP BY group_id
-                        ) g ON g.group_id = m.group_id
-                    ) gm ON gm.photo_id=p.id
-                    {page_clause} p.id IN ({holes})
-                    ORDER BY {order_by}
-                    """,
-                    [*params, *page_ids],
-                )
-            else:
-                rows = []
-        else:
-            total = int(state.db.scalar(
-                f"SELECT COUNT(*) FROM photos p LEFT JOIN assessments a ON a.photo_id=p.id "
-                f"LEFT JOIN overrides o ON o.photo_id=p.id{clause}", params) or 0)
-            rows = state.db.query(
-                f"""
-                SELECT p.id, p.path, p.rel_path, p.thumb_path, p.width, p.height, p.format,
-                       p.size_bytes, p.taken_at, p.camera, p.iso, p.aperture, p.shutter, p.focal_length,
-                       a.total, a.dims, a.category, a.reasons, a.group_id, a.is_group_best,
-                       a.updated_at AS scored_at,
-                       p.favorite, o.decision, o.category AS ov_category, o.note,
-                       COALESCE(gm.cnt, 0) AS group_size
-                FROM photos p
-                LEFT JOIN assessments a ON a.photo_id=p.id
-                LEFT JOIN overrides o ON o.photo_id=p.id
-                LEFT JOIN (
-                    SELECT m.photo_id, g.cnt
-                    FROM group_members m
-                    JOIN (
-                        SELECT group_id, COUNT(*) AS cnt
-                        FROM group_members GROUP BY group_id
-                    ) g ON g.group_id = m.group_id
-                ) gm ON gm.photo_id=p.id
-                {clause}
-                ORDER BY {order_by}
-                LIMIT ? OFFSET ?
-                """,
-                [*params, max(1, limit), max(0, offset)],
-            )
+            where.append("file_exists(p.path) = 1")
+            clause = (" WHERE " + " AND ".join(where)) if where else ""
+
+        total = int(state.db.scalar(
+            f"SELECT COUNT(*) FROM photos p LEFT JOIN assessments a ON a.photo_id=p.id "
+            f"LEFT JOIN overrides o ON o.photo_id=p.id{clause}", params) or 0)
+        rows = state.db.query(
+            f"""
+            SELECT p.id, p.path, p.rel_path, p.thumb_path, p.width, p.height, p.format,
+                   p.size_bytes, p.taken_at, p.camera, p.iso, p.aperture, p.shutter, p.focal_length,
+                   a.total, a.dims, a.category, a.reasons, a.group_id, a.is_group_best,
+                   a.updated_at AS scored_at,
+                   p.favorite, o.decision, o.category AS ov_category, o.note,
+                   COALESCE(gm.cnt, 0) AS group_size
+            FROM photos p
+            LEFT JOIN assessments a ON a.photo_id=p.id
+            LEFT JOIN overrides o ON o.photo_id=p.id
+            LEFT JOIN (
+                -- 组内成员数：只统计原图仍存在的成员，
+                -- 与展开托盘里实际看到的张数保持一致。
+                SELECT m.photo_id, g.cnt
+                FROM group_members m
+                JOIN photos pm ON pm.id = m.photo_id
+                JOIN (
+                    SELECT m2.group_id, COUNT(*) AS cnt
+                    FROM group_members m2
+                    JOIN photos p2 ON p2.id = m2.photo_id
+                    WHERE file_exists(p2.path) = 1
+                    GROUP BY m2.group_id
+                ) g ON g.group_id = m.group_id
+                WHERE file_exists(pm.path) = 1
+            ) gm ON gm.photo_id=p.id
+            {clause}
+            ORDER BY {order_by}
+            LIMIT ? OFFSET ?
+            """,
+            [*params, max(1, limit), max(0, offset)],
+        )
         return {
             "total": total,
             "offset": offset,
@@ -892,8 +860,10 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
     # ---- 相似组：返回组内全部成员，供缩略图堆叠展开时加载 ----
     @app.get("/api/group/{group_id}")
     def get_group(group_id: str, include_missing: bool = False) -> dict[str, Any]:
+        # 原图已删除的成员默认不展示，与列表口径一致（file_exists 见 db.py）
+        exists_sql = "" if include_missing else " AND file_exists(p.path) = 1"
         rows = state.db.query(
-            """
+            f"""
             SELECT p.id, p.path, p.rel_path, p.thumb_path, p.width, p.height, p.format,
                    p.size_bytes, p.taken_at, p.favorite, p.camera,
                    a.total, a.dims, a.category, a.reasons, a.group_id, a.is_group_best,
@@ -902,13 +872,11 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             JOIN photos p ON p.id = gm.photo_id
             LEFT JOIN assessments a ON a.photo_id = p.id
             LEFT JOIN overrides o ON o.photo_id = p.id
-            WHERE gm.group_id = ?
+            WHERE gm.group_id = ?{exists_sql}
             ORDER BY a.is_group_best DESC, a.total DESC, p.id ASC
             """,
             (group_id,),
         )
-        if not include_missing:
-            rows = [r for r in rows if r["path"] and Path(r["path"]).exists()]
         members = []
         for r in rows:
             brief = _photo_brief({
