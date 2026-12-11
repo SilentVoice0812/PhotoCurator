@@ -7,6 +7,7 @@
 2. 全程 **dry-run 先行**，界面先出清单，用户确认后才执行。
 3. 保留 **相对目录结构**，同名文件自动加后缀，**绝不覆盖**已有文件。
 4. 写 ``report.csv`` / ``report.json`` 与 XMP sidecar（Lightroom / darktable / digiKam 可读）。
+   照片与 RAW 底片**都**会写 sidecar，命名遵循 Adobe 约定（见 :func:`sidecar_path`）。
 """
 
 from __future__ import annotations
@@ -44,7 +45,7 @@ class ExportItem:
     reasons: list[str] = field(default_factory=list)
     comment: str | None = None
     review: dict[str, Any] | None = None
-    #: "photo"=照片本身；"raw"=按文件名匹配到的 RAW 底片（不写 XMP）
+    #: "photo"=照片本身；"raw"=按文件名匹配到的 RAW 底片（同样写 XMP）
     kind: str = "photo"
     #: 导出后的目标相对路径（平铺时就是文件名，保留层级时是相对路径）
     dst_rel: str = ""
@@ -62,6 +63,8 @@ class ExportItem:
             "reasons": self.reasons,
             "comment": self.comment,
             "kind": self.kind,
+            # 预览用：这条记录导出会写哪个 sidecar（RAW 与非 RAW 命名规则不同）
+            "sidecar": str(sidecar_path(self.dst)),
         }
 
 
@@ -74,7 +77,7 @@ class ExportPlan:
     mode: str = "copy"
     conflicts: list[str] = field(default_factory=list)
     total_size: int = 0
-    #: 按文件名匹配到的 RAW 底片（独立导出，不写 XMP，不参与照片计数）
+    #: 按文件名匹配到的 RAW 底片（独立导出，与照片写同样的 XMP，不参与照片计数）
     raw_items: list[ExportItem] = field(default_factory=list)
     #: 底片单独的目标目录；None 时使用 target_dir/RAW 子目录
     raw_target_dir: Path | None = None
@@ -543,15 +546,40 @@ def build_xmp(
 """
 
 
+def sidecar_path(dst: Path) -> Path:
+    """sidecar 的路径，命名遵循 Adobe Camera Raw / Lightroom 的约定。
+
+    - **RAW**（``.NEF`` / ``.CR3`` / ``.ARW`` …）：``DSC_0001.NEF`` → ``DSC_0001.xmp``
+      （**替换**扩展名）。Lightroom / ACR 只按「主文件名 + .xmp」找 RAW 的 sidecar，
+      写成 ``DSC_0001.NEF.xmp`` 会导致评分、关键词、点评在 LR 里全部读不到。
+    - **非 RAW**（JPG / PNG / HEIC …）：``a.jpg`` → ``a.jpg.xmp``（**追加**扩展名），
+      避免与同名 RAW 的 sidecar 撞名。
+
+    darktable / digiKam 对两种命名都能识别，Lightroom 严格按上面这条。
+    """
+    from .scanner import RAW_EXTENSIONS  # 延迟导入避免循环
+
+    if dst.suffix.lower() in RAW_EXTENSIONS:
+        return dst.with_suffix(".xmp")
+    return dst.with_suffix(dst.suffix + ".xmp")
+
+
 def write_xmp_sidecar(dst: Path, rating: int, category: str | None,
                       labels: list[str], comment: str | None) -> Path:
-    """在目标文件旁写 ``.xmp`` sidecar。"""
-    xmp_path = dst.with_suffix(dst.suffix + ".xmp")
+    """在目标文件旁写 ``.xmp`` sidecar（命名规则见 :func:`sidecar_path`）。"""
+    xmp_path = sidecar_path(dst)
     all_labels = list(labels)
     if category:
         all_labels.insert(0, category)
     xmp_path.write_text(build_xmp(rating, category, all_labels, comment), encoding="utf-8")
     return xmp_path
+
+
+def _rating_and_labels(item: ExportItem) -> tuple[int, list[str]]:
+    """sidecar 内容：0~5 星（总分 / 20 取整）+ 前三条扣分原因。照片与底片共用。"""
+    rating = int(max(0, min(5, round(item.total / 20))))
+    labels = [r.split("（")[0] for r in item.reasons[:3]]
+    return rating, labels
 
 
 # ---------------------------------------------------------------------------
@@ -566,6 +594,8 @@ class ExportResult:
     failed: int = 0
     sidecars: int = 0
     raw_copied: int = 0
+    #: 为 RAW 底片写出的 XMP sidecar 数量（与 sidecars 分开计，便于核对）
+    raw_sidecars: int = 0
     errors: list[str] = field(default_factory=list)
     report_csv: str | None = None
     report_json: str | None = None
@@ -577,6 +607,7 @@ class ExportResult:
             "failed": self.failed,
             "sidecars": self.sidecars,
             "raw_copied": self.raw_copied,
+            "raw_sidecars": self.raw_sidecars,
             "errors": self.errors[:50],
             "report_csv": self.report_csv,
             "report_json": self.report_json,
@@ -594,12 +625,20 @@ def execute_export(
 
     ``mode='copy'``：复制原文件到目标目录，原文件不动。
     ``mode='move'``：复制到目标目录 → 校验一致 → 原文件移入回收站。
+
+    ``write_sidecar=True`` 时照片**与 RAW 底片**都会写 XMP sidecar
+    （底片计数在 ``result.raw_sidecars``）；RAW 始终只复制，不会被移入回收站。
     """
     result = ExportResult()
     target = plan.target_dir
     if target is None:
         raise ExportError("导出计划缺少目标目录")
     target.mkdir(parents=True, exist_ok=True)
+
+    # 本次导出已写过的 sidecar 路径：照片与底片落在同一目录、且主文件名相同
+    # （例如被导出的「照片」本身就是 RAW）时，两者的 sidecar 会指向同一个文件，
+    # 后写的不能把先写的覆盖掉。
+    written_sidecars: set[Path] = set()
 
     for i, item in enumerate(plan.items, 1):
         try:
@@ -623,9 +662,10 @@ def execute_export(
                 result.copied += 1
 
             if write_sidecar:
-                rating = int(max(0, min(5, round(item.total / 20))))
-                labels = [r.split("（")[0] for r in item.reasons[:3]]
-                write_xmp_sidecar(dst, rating, item.category, labels, item.comment)
+                rating, labels = _rating_and_labels(item)
+                written_sidecars.add(
+                    write_xmp_sidecar(dst, rating, item.category, labels, item.comment)
+                )
                 result.sidecars += 1
 
         except Exception as exc:
@@ -636,7 +676,8 @@ def execute_export(
             progress(i, len(plan.items), item.src.name)
 
     # RAW 底片：始终复制（即使 mode='move' 也只复制底片，不移动原底片），
-    # 不写 XMP、不计入照片复制数。
+    # 不计入照片复制数。sidecar 与照片同内容，但命名按 RAW 约定（见 sidecar_path），
+    # 这样把底片目录直接拖进 Lightroom 就能看到星级 / 关键词 / 点评。
     for raw_item in plan.raw_items:
         try:
             raw_item.dst.parent.mkdir(parents=True, exist_ok=True)
@@ -647,6 +688,13 @@ def execute_export(
                 dst.unlink(missing_ok=True)
                 raise ExportError(f"底片复制校验失败：{raw_item.src.name}")
             result.raw_copied += 1
+
+            if write_sidecar and sidecar_path(dst) not in written_sidecars:
+                rating, labels = _rating_and_labels(raw_item)
+                written_sidecars.add(
+                    write_xmp_sidecar(dst, rating, raw_item.category, labels, raw_item.comment)
+                )
+                result.raw_sidecars += 1
         except Exception as exc:
             result.failed += 1
             result.errors.append(f"底片 {raw_item.src.name}：{type(exc).__name__}: {exc}"[:300])

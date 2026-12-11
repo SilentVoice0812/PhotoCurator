@@ -25,6 +25,7 @@ flowchart TD
 ```
 
 > 评分全流程的原理、公式、参数与落库结构见下方 **[评分流程详解](#评分流程详解)**。
+> 用了哪些模型、哪些随安装包、哪些要联网下载、出处与许可，见 **[模型清单](#模型清单哪些随包哪些要下载)**。
 
 ## 快速开始
 
@@ -353,6 +354,11 @@ blended_dim = local_dim(0~1) × (1 - w) + llm_dim(0~100)/100 × w
 - 用 pHash + 拍摄时间做连拍/相似分组（`pipeline/dedup.py`），组内按最终总分选最优代表。
 - 未分组照片的 `is_group_best` 必须是 **NULL**，不是 0——否则会被误当成「组内次优」而漏导出。
 - 导出默认只取组内最优，且走「按筛选条件」或「按勾选照片」两条路径共用的同一套筛选 SQL。
+- **XMP sidecar**：照片与 RAW 底片都会写（同一个「导出 XMP」开关）。命名遵循 Adobe Camera Raw / Lightroom：
+  RAW 是 `DSC_0001.NEF` → `DSC_0001.xmp`（**替换**扩展名，LR 只认这个），非 RAW 是 `a.jpg` → `a.jpg.xmp`（**追加**，避免与同名 RAW 撞名）。
+  内容含 `xmp:Rating`（总分 / 20 取整成 0~5 星）、`dc:subject`（类别 + 前三条扣分原因）、`photoshop:Instructions` / `dc:description`（AI 点评）。
+  底片被重命名（如 `DSC_0001_1.NEF`）时 sidecar 跟着新主文件名走。
+  **直接把底片目录拖进 Lightroom 就能看到星级、关键词和点评**，不需要再手动同步。
 
 ### 9. 落库结构
 
@@ -393,6 +399,61 @@ blended_dim = local_dim(0~1) × (1 - w) + llm_dim(0~100)/100 × w
 - 实测（1211 张 / 18695 条评分）：指标读取 **0.147s → 0.035s**，评分写回 **0.216s → 0.028s**。
 - 扫描与推理保持串行，刻意不做并发，避免多个 CLIP/pyiqa 实例同时加载导致内存暴涨。
 
+## 模型清单（哪些随包、哪些要下载）
+
+本项目一共用到 **4 个随安装包分发的模型文件** + **4 个按需下载的可选模型** + **1 个云端大模型服务**。
+**一个模型都不下载也能跑完整流程**（本地算子 + 启发式分类 + 本地画质分），只是分类与画质精度会降级；
+下表最后给了「缺什么会退化成什么」的对照。
+
+### 1. 随安装包分发（离线可用，装完即生效）
+
+| 模型 | 文件（`photocurator/assets/`） | 体积 | 出处 | 许可 | 在本项目里干什么 |
+|---|---|---|---|---|---|
+| **YuNet 人脸检测** | `face_detection_yunet_2023mar.onnx` | 228 KB | [opencv/opencv_zoo](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) | Apache-2.0 | ① 分类**硬门控**：检不到真实人脸就不许 CLIP 把花瓣/晚霞判成人像或 cos；② 构图维度的主体位置（取双眼中点，比边缘重心稳）；③ 眼睛 ROI 暗区形态估计「闭眼」硬伤。推理走 `cv2.dnn`，零额外依赖 |
+| **PP-HumanSeg 人体分割** | `human_segmentation_pphumanseg_2023mar.onnx` | 约 6 MB | [opencv/opencv_zoo](https://github.com/opencv/opencv_zoo/tree/main/models/human_segmentation_pphumanseg) | Apache-2.0 | ① 「画面里有没有人」的**像素级**硬证据——背身/蒙面/远景 cos 检不到脸时全靠它；② 人物外接框顶部 22% 的高饱和非自然色 → 彩色假发判据；③ `person_crop()` 裁出人物区域再送 CLIP 做 cos/portrait 二分（把展厅背景裁掉）；④ 有人时屏蔽风景/花草/建筑的构图加成。同样走 `cv2.dnn` |
+| **CLIP ViT-B/32 视觉编码器（int8）** | `clip_vitb32_visual_int8.onnx` | 91 MB | 本项目用 `tools/export_clip_onnx.py` 从 open_clip `ViT-B-32` / `pretrained="openai"` 导出，再用 onnxruntime 动态量化（QUInt8，仅 MatMul/Gemm） | MIT（OpenAI 原始权重） | zero-shot 9 类题材分类 + 两组**独立二分**（有人/无人、cos/普通人像）。这是「人像/cos 识别准不准」的关键：桌面版带上它之后 cos 召回 86.4% → 92.4%、日常误判 15.9% → 12.1% |
+| **CLIP 提示文本库** | `clip_text_bank.npz` | 48 KB | 本项目由 `scoring/templates.py` 的提示生成 | 本项目自有 | 三组提示的**预计算**向量（9 分类正向/反向 + 人物二分 + cos 二分）与提示 sha1。运行时不需要分词器、文本编码器、联网 |
+
+配套运行时：`opencv-python-headless`（YuNet / PP-HumanSeg）、`onnxruntime`（CLIP）——两者都随包，
+所以桌面版**不需要 torch**（带上 torch 安装包会从约 300 MB 涨到 2 GB+）。
+
+模型查找顺序：`PHOTOCURATOR_CLIP_DIR` → `~/.photocurator/models` → 包内 `assets/`；
+`PHOTOCURATOR_CLIP_BACKEND=torch|onnx|off` 可强制后端（`off` = 纯启发式）。
+文本库里的提示 sha1 与当前 `templates.py` 对不上时会**自动禁用并回退**，不会静默用旧向量算错分类。
+
+> 仓库里还有一个 `clip_vitb32_visual.onnx`（335 MB，fp32 基准），只用于导出/校验一致性，**不进安装包、不入 git**。
+
+### 2. 需要下载的可选模型（不装也能用）
+
+| 模型 | 体积 | 出处 | 许可 | 作用 | 怎么装 |
+|---|---|---|---|---|---|
+| **CLIP ViT-B/32（PyTorch 权重）** | ~350 MB | HuggingFace [`timm/vit_base_patch32_clip_224.openai`](https://huggingface.co/timm/vit_base_patch32_clip_224.openai)（open_clip 的 `pretrained="openai"` 就是它） | MIT | 与随包的 int8 ONNX 是**同一个模型**的另一种形态：精度略高（92.6% / 11.0% vs 92.4% / 12.1%），代价是要 torch | 仅源码环境：`pip install -e ".[clip]"` 后首次分类自动下载到 `~/.cache/huggingface/hub`；国内走 `HF_ENDPOINT=https://hf-mirror.com`。桌面版**不需要**它 |
+| **MUSIQ（pyiqa，KonIQ-10k 权重）** | 104 MB | HuggingFace [`chaofengc/IQA-PyTorch-Weights`](https://huggingface.co/chaofengc/IQA-PyTorch-Weights) 的 `musiq_koniq_ckpt-e95806b9.pth` | 需逐个核对（见 `MODEL_POLICY.md`） | 无参考画质评估（NR-IQA），与本地画质算子**各占 50%** 融合进「画质」维度，改善浅景深/噪声片的误判 | 桌面版：设置里「本地模型」一键下载 → 在 `~/.photocurator/models/runtime` 建独立 venv 装 CPU 版 torch + pyiqa，权重落在 `~/.cache/torch/hub/pyiqa/`；主进程不装 torch，由常驻子进程推理。源码环境：`pip install -e ".[models]"` |
+| **CLIP-IQA+（pyiqa）** | ~244 MB | 同上（learned prompts 仅 17 KB，真正的 CLIP RN50 backbone 在 HF 缓存） | 需逐个核对 | 零样本画质评估，泛化好但体积大；可与 MUSIQ **同时勾选**，多个指标取平均 | 同上 |
+| **U²-Net（rembg `u2netp`）** | ~4.7 MB | [danielgatis/rembg](https://github.com/danielgatis/rembg) 分发的权重，落在 `~/.rembg/models/u2netp/u2netp.onnx` | rembg 为 MIT；U²-Net 原始权重为 Apache-2.0 | 通用主体分割兜底：没有脸的画面（宠物/静物/风光主体）也能拿到主体位置 | 仅源码环境：`pip install rembg onnxruntime` 后在设置里勾选；桌面版未含，勾选后自动降级到边缘重心 |
+
+### 3. 云端大模型（不是本地模型）
+
+| 服务 | 用途 | 说明 |
+|---|---|---|
+| MiniMax（OpenAI 兼容接口，默认 `MiniMax-M3.1-Flash`） | 语义点评、四维打分、参数级后期建议 | 需在设置里填 `base_url` / `api_key` / `model`；只有**主动触发点评**的照片会被压缩后上传，Key 只存服务端内存 |
+
+### 4. 完全不用模型的部分
+
+L1 的五个确定性算子（合焦、曝光、噪声、白平衡、水平线）、pHash 连拍分组、缩略图、EXIF、
+本地画质/构图/美学维度、导出与报告——全部是纯 numpy / OpenCV 计算，不依赖任何模型文件。
+
+### 5. 缺模型时的降级对照
+
+| 缺什么 | 退化成什么 | 界面表现 | 影响 |
+|---|---|---|---|
+| CLIP（模型文件或 onnxruntime 缺失） | 纯启发式分类 | 侧栏「运行状态 → 分类器」显示**启发式**（有 CLIP 时显示 CLIP） | cos 召回 86.4%、日常误判 15.9%（有 CLIP 时 92.4% / 12.1%） |
+| YuNet | 肤色占比 + 边缘重心 | — | 花瓣/晚霞可能被误判成人像；人像构图分区分度下降；无闭眼检测 |
+| PP-HumanSeg | 只认人脸 | — | 背身/蒙面/远景 cos 会被判成风景或建筑 |
+| pyiqa（MUSIQ / CLIP-IQA+） | 只用本地画质算子 | 侧栏「本地增强」显示**未启用（可选）**或**已勾选待安装** | 画质维度与主观观感相关性下降，不影响其他维度 |
+| U²-Net（rembg） | 边缘重心估主体 | 设置里如实显示「桌面打包版未包含」 | 无脸画面的构图分区分度下降 |
+| MiniMax Key | 只用本地分 | 「在线模型」显示未配置，AI 点评不可用 | 没有文字点评与参数建议，总分仍可用 |
+
 ## 安全设计
 
 - 默认 **复制**，原图不动；`move` 模式走 **Windows 回收站**（`Microsoft.VisualBasic.FileIO`），可还原；
@@ -400,6 +461,8 @@ blended_dim = local_dim(0~1) × (1 - w) + llm_dim(0~100)/100 × w
 - 同名文件自动加后缀，**绝不覆盖**；
 - 默认**平铺导出**到目标目录（源目录的 `P0/` 等子目录层级不带过去），勾选「保留源目录层级」才还原；跨目录导出默认同样平铺，同名文件靠 `_1` 后缀区分；
 - 导出 `report.csv` / `report.json` / XMP sidecar（Lightroom / darktable / digiKam 可读）；
+  照片与 **RAW 底片都写 sidecar**，命名按 Adobe 约定：RAW 用「主文件名 + `.xmp`」（`DSC_0001.NEF` → `DSC_0001.xmp`），
+  其余格式用「文件名 + `.xmp`」（`a.jpg` → `a.jpg.xmp`），两者不会撞名；
 - 任何测试都不修改或删除样本原图。
 
 ## 项目结构
@@ -419,7 +482,7 @@ photo-curator/
 │   │   ├── deterministic.py   # L1 五个确定性算子 + 辅助量 + 后期建议
 │   │   ├── dimensions.py      # 本地画质/构图/美学维度
 │   │   ├── subject.py         # YuNet 人脸 / U²-Net 主体信号
-│   │   ├── classifier.py      # CLIP + 启发式分类（v11）
+│   │   ├── classifier.py      # CLIP（torch / ONNX 双后端）+ 启发式分类（v13）
 │   │   ├── iqa.py             # 多模型 pyiqa 子进程推理
 │   │   ├── models.py          # 本地模型安装器（优雅降级）
 │   │   ├── templates.py       # 分类权重模板 T-v3
@@ -433,7 +496,7 @@ photo-curator/
 │   └── server/api.py          # FastAPI
 ├── web/                       # React + TypeScript 前端
 ├── demo/photos/               # 19 张演示图库
-├── tests/                     # 292 个测试
+├── tests/                     # 314 个测试
 ├── docs/技术方案与开发计划.md
 └── MODEL_POLICY.md
 ```
@@ -450,7 +513,7 @@ photo-curator/
 | P5 大模型层 | JSON 合法率 100%、断网不中断 | ✅ 真实照片 19/19 成功，JSON 全部合法 |
 | P6 GUI + 导出 | 原图不被修改、无覆盖丢失 | ✅ 实测 19 张原图完好 |
 | P7 打包交付 | 纯净机器双击运行 | ✅ PyInstaller onedir，exe 启动实测通过（API + 静态资源 200） |
-| P8 评分链路优化 | 大库评分可流畅交互 | ✅ 指标读取提速 4.2x、评分写回提速 7.7x；309 项测试通过 |
+| P8 评分链路优化 | 大库评分可流畅交互 | ✅ 指标读取提速 4.2x、评分写回提速 7.7x；314 项测试通过 |
 | P9 分类精度与桌面版对齐 | 桌面安装包含 CLIP，指标接近源码环境 | ✅ ONNX int8 后端：cos 召回 92.4% / 日常误判 12.1%（源码 92.6% / 11.0%，纯启发式 86.4% / 15.9%） |
 
 ### 桌面版打包（Windows / macOS）

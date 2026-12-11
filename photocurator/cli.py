@@ -199,7 +199,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--mode", choices=["copy", "move"], default="copy")
     s.add_argument("--min-score", type=float, default=None)
     s.add_argument("--dry-run", action="store_true", help="只预览不执行")
-    s.add_argument("--no-sidecar", action="store_true")
+    s.add_argument("--no-sidecar", action="store_true",
+                   help="不写 XMP sidecar（照片与 RAW 底片都不写）")
     s.set_defaults(func=cmd_export)
 
     s = sub.add_parser("serve", help="启动 Web 服务（前端 GUI）")

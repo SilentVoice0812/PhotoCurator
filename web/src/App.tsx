@@ -996,7 +996,7 @@ export default function App() {
         write_sidecar: writeSidecar,
         write_reports: writeReports,
       })
-      notify(`导出成功：${r.copied + r.moved} 张照片${r.raw_copied ? ` + ${r.raw_copied} 张底片` : ''}${r.failed ? `，${r.failed} 失败` : ''}`)
+      notify(`导出成功：${r.copied + r.moved} 张照片${r.raw_copied ? ` + ${r.raw_copied} 张底片` : ''}${r.sidecars + (r.raw_sidecars || 0) ? `，XMP ${r.sidecars + (r.raw_sidecars || 0)} 个` : ''}${r.failed ? `，${r.failed} 失败` : ''}`)
       setHideDoneStrip(true)
       setShowExport(false)
     } catch (e) {
@@ -1946,7 +1946,7 @@ export default function App() {
                 </div>
               </div>
               <div className="export-hint" style={{ marginTop: -8, marginBottom: 14 }}>
-                设置来源目录后，<b>照片与同名 RAW 底片会在同一次导出中一起生成</b>，但分别进入照片目标目录与底片目标目录；底片始终复制（不会移入回收站），也不写 XMP。
+                设置来源目录后，<b>照片与同名 RAW 底片会在同一次导出中一起生成</b>，但分别进入照片目标目录与底片目标目录；底片始终复制（不会移入回收站）。勾选 XMP 后底片也会写 sidecar，按 Lightroom 约定命名为<b>同名 .xmp</b>（如 DSC_0001.NEF → DSC_0001.xmp），拖进 LR 即可看到星级/关键词/点评。
               </div>
 
               {/* 附带文件：XMP sidecar 与 report 由用户勾选 */}
@@ -2365,7 +2365,7 @@ export default function App() {
                 {' '}· 共 <strong>{plan.count}</strong> 张 · {plan.total_size_mb} MB
                 {' '}· 目录结构 <strong>{preserveStructure ? '保留源目录层级' : '平铺（直接落在目标目录）'}</strong>
                 {plan.raw_count > 0 && <> · 底片 <strong>{plan.raw_count}</strong> 张 → <strong>{plan.raw_target_dir}</strong>（与照片分开）</>}
-                {' '}· XMP {writeSidecar ? '导出' : '不导出'} · 报告 {writeReports ? '导出' : '不导出'}
+                {' '}· XMP {writeSidecar ? '导出' : '不导出'}{plan.raw_count > 0 && writeSidecar ? '（照片 + 底片）' : ''} · 报告 {writeReports ? '导出' : '不导出'}
               </p>
               {rawSourceDir && plan.raw_missing.length > 0 && (
                 <div className="warn-strip" style={{ marginTop: 0, marginBottom: 12 }}>

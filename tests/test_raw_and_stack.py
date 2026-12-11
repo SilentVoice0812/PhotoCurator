@@ -218,3 +218,118 @@ def test_export_plan_api_accepts_category(tmp_path: Path) -> None:
     })
     assert resp.status_code == 200
     assert resp.json()["count"] == 0
+
+
+# ---------------------------------------------------------------------------
+# RAW 底片的 XMP sidecar（Lightroom 按「主文件名 + .xmp」找 RAW 的 sidecar）
+# ---------------------------------------------------------------------------
+
+def test_sidecar_path_naming() -> None:
+    """RAW 替换扩展名，其余追加扩展名 —— 写错的话 LR 读不到评分/关键词。"""
+    from photocurator.pipeline.exporter import sidecar_path
+
+    assert sidecar_path(Path("DSC_0001.NEF")).name == "DSC_0001.xmp"
+    assert sidecar_path(Path("DSC_0001.CR3")).name == "DSC_0001.xmp"
+    assert sidecar_path(Path("IMG_0001.ARW")).name == "IMG_0001.xmp"
+    # 大小写不敏感（Windows 相机常给 .NEF / .Nef）
+    assert sidecar_path(Path("DSC_0001.nef")).name == "DSC_0001.xmp"
+    # 非 RAW 追加，避免与同名 RAW 的 sidecar 撞名
+    assert sidecar_path(Path("a.jpg")).name == "a.jpg.xmp"
+    assert sidecar_path(Path("a.HEIC")).name == "a.HEIC.xmp"
+    # 重命名后的底片跟随新主文件名
+    assert sidecar_path(Path("DSC_0001_1.NEF")).name == "DSC_0001_1.xmp"
+
+
+def test_raw_export_writes_sidecar(tmp_path: Path) -> None:
+    """底片与照片同批导出时都写 XMP，且命名各自符合约定。"""
+    root = tmp_path / "src"
+    root.mkdir()
+    raw_dir = tmp_path / "NEF"
+    raw_dir.mkdir()
+    (raw_dir / "DSC_0001.NEF").write_bytes(b"RAW" * 100)
+    db = Database(AppConfig(home=tmp_path / "home").db_path)
+    pid = _seed(db, root, "DSC_0001.JPG", total=100.0)
+    target = tmp_path / "out"
+
+    plan = build_plan(db, root, target, selected_ids=[pid],
+                      scope="source", raw_source_dir=str(raw_dir))
+    # 预览里就能看到各自会写哪个 sidecar
+    assert plan.as_dict()["items"][0]["sidecar"].endswith("DSC_0001.JPG.xmp")
+    assert plan.as_dict()["raw_items"][0]["sidecar"].endswith("DSC_0001.xmp")
+
+    result = execute_export(plan, write_sidecar=True, write_reports=False)
+    assert result.sidecars == 1
+    assert result.raw_copied == 1
+    assert result.raw_sidecars == 1
+
+    photo_xmp = target / "DSC_0001.JPG.xmp"
+    raw_xmp = target / "RAW" / "DSC_0001.xmp"
+    assert photo_xmp.exists()
+    assert raw_xmp.exists()
+    # 绝不能写成 DSC_0001.NEF.xmp —— Lightroom 认不出这个文件名
+    assert not (target / "RAW" / "DSC_0001.NEF.xmp").exists()
+
+    # 内容与照片一致：100 分 → 5 星，类别进关键词
+    text = raw_xmp.read_text(encoding="utf-8")
+    assert "<xmp:Rating>5</xmp:Rating>" in text
+    assert "<rdf:li>landscape</rdf:li>" in text
+
+    # 关掉 sidecar 时照片与底片都不写
+    target2 = tmp_path / "out2"
+    plan2 = build_plan(db, root, target2, selected_ids=[pid],
+                       scope="source", raw_source_dir=str(raw_dir))
+    result2 = execute_export(plan2, write_sidecar=False, write_reports=False)
+    assert result2.sidecars == 0 and result2.raw_sidecars == 0
+    assert not list(target2.rglob("*.xmp"))
+
+
+def test_raw_sidecar_follows_renamed_negative(tmp_path: Path) -> None:
+    """目标已存在同名底片时会被重命名，sidecar 必须跟着新主文件名走。"""
+    root = tmp_path / "src"
+    root.mkdir()
+    raw_dir = tmp_path / "NEF"
+    raw_dir.mkdir()
+    (raw_dir / "DSC_0002.NEF").write_bytes(b"RAW" * 80)
+    db = Database(AppConfig(home=tmp_path / "home").db_path)
+    pid = _seed(db, root, "DSC_0002.JPG", total=60.0)
+    target = tmp_path / "out"
+
+    # 先占位，让第二次导出触发 unique_dst 重命名
+    (target / "RAW").mkdir(parents=True)
+    (target / "RAW" / "DSC_0002.NEF").write_bytes(b"OLD")
+
+    plan = build_plan(db, root, target, selected_ids=[pid],
+                      scope="source", raw_source_dir=str(raw_dir))
+    result = execute_export(plan, write_sidecar=True, write_reports=False)
+    assert result.raw_copied == 1 and result.raw_sidecars == 1
+    assert (target / "RAW" / "DSC_0002_1.NEF").exists()
+    assert (target / "RAW" / "DSC_0002_1.xmp").exists()
+    # 占位的旧底片及其 sidecar 都不受影响
+    assert (target / "RAW" / "DSC_0002.NEF").read_bytes() == b"OLD"
+    assert not (target / "RAW" / "DSC_0002.xmp").exists()
+
+
+def test_raw_photo_and_negative_sidecars_do_not_collide(tmp_path: Path) -> None:
+    """被导出的「照片」本身是 RAW、且底片目标目录与照片相同：两边各有自己的 sidecar。
+
+    同名底片会被 unique_dst 重命名成 DSC_0003_1.NEF，sidecar 跟着新主文件名走，
+    不会覆盖照片那条记录写出的 DSC_0003.xmp。
+    """
+    root = tmp_path / "src"
+    root.mkdir()
+    raw_dir = tmp_path / "NEF"
+    raw_dir.mkdir()
+    (raw_dir / "DSC_0003.NEF").write_bytes(b"RAW" * 60)
+    db = Database(AppConfig(home=tmp_path / "home").db_path)
+    pid = _seed(db, root, "DSC_0003.NEF", fmt="nef", total=80.0)
+    target = tmp_path / "out"
+
+    plan = build_plan(db, root, target, selected_ids=[pid], scope="source",
+                      raw_source_dir=str(raw_dir), raw_target_dir=str(target))
+    result = execute_export(plan, write_sidecar=True, write_reports=False)
+    assert result.sidecars == 1 and result.raw_sidecars == 1
+    assert (target / "DSC_0003.NEF").exists()
+    assert (target / "DSC_0003_1.NEF").exists()
+    # 两条记录的 sidecar 各写各的，没有互相覆盖
+    assert (target / "DSC_0003.xmp").exists()
+    assert (target / "DSC_0003_1.xmp").exists()

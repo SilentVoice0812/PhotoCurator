@@ -165,6 +165,8 @@ export interface ExportItemBrief {
   total: number
   category: string | null
   kind: 'photo' | 'raw'
+  /** 导出会写出的 sidecar 路径（RAW 为同名 .xmp，其余为 文件名.扩展名.xmp） */
+  sidecar?: string
 }
 
 export interface ExportPlanResponse {
@@ -183,6 +185,8 @@ export interface ExportPlanResponse {
 
 export interface ExportResult {
   copied: number; moved: number; failed: number; sidecars: number; raw_copied: number
+  /** 为 RAW 底片写出的 XMP sidecar 数量（照片的计入 sidecars） */
+  raw_sidecars?: number
   errors: string[]; report_csv: string | null; report_json: string | null
 }
 
