@@ -34,11 +34,11 @@ flowchart TD
 不想装 Python / Node 的普通用户直接用桌面版：打开
 [GitHub Releases 最新版](https://github.com/SilentVoice0812/PhotoCurator/releases/latest)，按系统选一个：
 
-| 系统 | 架构 | 下载（v0.1.11） |
+| 系统 | 架构 | 下载（v1.0.0 首个正式版） |
 |---|---|---|
-| Windows 10/11 | x64 | `PhotoCurator_v0.1.11_Windows_x64.zip`（[直链](https://github.com/SilentVoice0812/PhotoCurator/releases/download/v0.1.11/PhotoCurator_v0.1.11_Windows_x64.zip)） |
-| macOS | Apple Silicon（M1/M2/M3/M4） | `PhotoCurator_macOS_arm64.dmg`（[直链](https://github.com/SilentVoice0812/PhotoCurator/releases/download/v0.1.11/PhotoCurator_macOS_arm64.dmg)）或同名 `.zip` |
-| macOS | Intel | `PhotoCurator_macOS_x86_64.dmg`（[直链](https://github.com/SilentVoice0812/PhotoCurator/releases/download/v0.1.11/PhotoCurator_macOS_x86_64.dmg)）或同名 `.zip` |
+| Windows 10/11 | x64 | `PhotoCurator_v1.0.0_Windows_x64.zip`（[直链](https://github.com/SilentVoice0812/PhotoCurator/releases/download/v1.0.0/PhotoCurator_v1.0.0_Windows_x64.zip)） |
+| macOS | Apple Silicon（M1/M2/M3/M4） | `PhotoCurator_macOS_arm64.dmg`（[直链](https://github.com/SilentVoice0812/PhotoCurator/releases/download/v1.0.0/PhotoCurator_macOS_arm64.dmg)）或同名 `.zip` |
+| macOS | Intel | `PhotoCurator_macOS_x86_64.dmg`（[直链](https://github.com/SilentVoice0812/PhotoCurator/releases/download/v1.0.0/PhotoCurator_macOS_x86_64.dmg)）或同名 `.zip` |
 
 macOS 不确定芯片：点左上角苹果菜单 →「关于本机」，Apple Silicon 选 `arm64`，Intel 选 `x86_64`；不要用 Rosetta 跨架构运行，选对应版本即可。
 
@@ -61,7 +61,7 @@ macOS 不确定芯片：点左上角苹果菜单 →「关于本机」，Apple S
 - AI 点评与 pyiqa 学术画质模型是**可选增强**：在设置里填 MiniMax 兼容的 `base_url` / `api_key` / `model` 才启用 AI；
   pyiqa（MUSIQ / CLIP-IQA+）可在设置里一键下载，失败会自动降级为本地算法分，不影响主流程。
   macOS 上使用 pyiqa 需要本机有 Python 3，可用环境变量 `PHOTOCURATOR_PYTHON=/path/to/python3` 指定解释器。
-- 校验完整性（可选）：Windows 用 `certutil -hashfile PhotoCurator_v0.1.11_Windows_x64.zip SHA256`，
+- 校验完整性（可选）：Windows 用 `certutil -hashfile PhotoCurator_v1.0.0_Windows_x64.zip SHA256`，
   macOS 用 `shasum -a 256 PhotoCurator_macOS_arm64.dmg`；结果与 Release 页对应 `.sha256` 文件一致即可。
 
 需要改代码或跑 CLI 时再按下面的源码方式准备环境。
@@ -544,22 +544,26 @@ pyinstaller photocurator.spec --noconfirm --clean
 
 ```bash
 pyinstaller photocurator.spec --noconfirm --clean \
-  --distpath dist_v22 --workpath build_v19
-# 产物：dist_v22/PhotoCurator/PhotoCurator.exe
+  --distpath dist_v24 --workpath build_v24
+# 产物：dist_v24/PhotoCurator/PhotoCurator.exe（目录约 387 MB，zip 约 180 MB）
 ```
 
-GitHub Releases 的 Windows `v0.1.11` 预编译包就是由 `dist_v22/PhotoCurator/` 压缩生成的，
-前端 `web/dist` 在打包前已构建，包内页面哈希与源码构建产物一致。
+GitHub Releases 的 Windows `v1.0.0` 预编译包就是由 `dist_v24/PhotoCurator/` 压缩生成的，
+前端 `web/dist` 在打包前已构建（先 `cd web && npm run build`），包内页面哈希与源码构建产物一致。
 
 macOS 不能从 Windows 交叉编译，因此改用 GitHub Actions：`.github/workflows/build-macos.yml`
 在 `macos-15-intel` 与 `macos-15`（Apple Silicon）runner 上构建 `PhotoCurator.app`，
-再生成 dmg / zip 并上传到同一个 `v0.1.11` Release。需要重出包时在 Actions 页手动点 **Run workflow**。
+再生成 dmg / zip 并上传到同一个 `v1.0.0` Release。需要重出包时在 Actions 页手动点 **Run workflow**。
 
-- onedir 布局：Windows 的 `PhotoCurator.exe` 约 13 MB、整个目录约 210 MB；macOS 产出 `PhotoCurator.app`，
-  dmg 约 70~97 MB（主要是 OpenCV/NumPy 运行时），都不需要用户安装 Python。
-- 排除了 `torch` / `open_clip` / `pyiqa` / `onnxruntime` / `rembg`（约 2 GB）——它们是可选模型层，
-  代码里惰性导入，缺失时自动降级，主流程不受影响。
-- **例外**：YuNet 人脸检测模型（228KB ONNX）随包分发，所以 P0 的人像构图 + 闭眼检测在桌面版直接生效；
+- onedir 布局：Windows 的 `PhotoCurator.exe` 约 15 MB、整个目录约 387 MB（含 CLIP int8 模型 91 MB、
+  onnxruntime、OpenCV/NumPy 运行时）；macOS 产出 `PhotoCurator.app`，dmg 约 70~97 MB。都不需要用户安装 Python。
+- 排除了 `torch` / `open_clip` / `pyiqa` / `rembg`（约 2 GB）——它们是可选模型层。
+  **例外**：CLIP int8 视觉编码器 + 预计算文本库（约 91 MB）随包分发，走 `onnxruntime`，桌面版分类精度
+  已从纯启发式的 cos 召回 86.4% / 日常误判 15.9% 提升到 92.4% / 12.1%。
+  torch / open_clip / pyiqa / rembg 都是函数内惰性导入，未安装时自动降级，主流程不受影响。
+- **例外**：YuNet 人脸检测（228 KB）与 PP-HumanSeg 人体分割（6 MB）随包分发，走 `cv2.dnn`，
+  人像构图 / 闭眼检测 / 背身 cos 识别在桌面版直接生效；
+
   U²-Net 只在源码环境可用；pyiqa 虽未打进包，但可在设置里**自主下载**（独立 venv + 权重，约 300MB），
   下载完成后自动启用并由外部 Python 常驻进程推理，主包体积不变。未下载时自动降级不报错。
 - **多模型取平均**：MUSIQ 与 CLIP-IQA+ 可**同时勾选**，评分时两者结果取平均；单个模型加载失败不影响另一个参与评分。
