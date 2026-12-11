@@ -13,6 +13,9 @@ weights/
 !photocurator/assets/face_detection_yunet_2023mar.onnx
 # PP-HumanSeg 人体分割模型（6 MB）：背身/蒙面 cos 检不到人脸时的「有没有人」硬证据
 !photocurator/assets/human_segmentation_pphumanseg_2023mar.onnx
+# CLIP int8 视觉编码器（91 MB，< GitHub 单文件 100 MB 上限）：桌面安装包的分类精度依赖它，
+# 必须入库才能在 CI 里直接打包。fp32 基准模型（335 MB）仍然忽略，只用于本地导出校验。
+!photocurator/assets/clip_vitb32_visual_int8.onnx
 *.pth
 *.pt
 *.safetensors
