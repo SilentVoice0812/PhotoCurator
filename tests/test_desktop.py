@@ -72,3 +72,26 @@ def test_select_folder_uses_pywebview_native_dialog() -> None:
     assert api.select_folder() == r"D:\NIKON\test"
     assert window.kwargs["dialog_type"] == 20
     assert window.kwargs["allow_multiple"] is False
+
+
+def test_launcher_headless_flag(monkeypatch) -> None:
+    """PHOTOCURATOR_NO_WINDOW=1 时不开窗口（冒烟测试 / CI 验证安装包用）。"""
+    import importlib
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    launcher = importlib.import_module("launcher")
+
+    calls: dict = {}
+    monkeypatch.setattr(launcher, "_acquire_single_instance", lambda: True)
+    monkeypatch.setattr(launcher, "run", lambda **kw: calls.update(kw) or 0)
+
+    monkeypatch.setenv("PHOTOCURATOR_NO_WINDOW", "1")
+    assert launcher.main() == 0
+    assert calls["window"] is False
+
+    monkeypatch.delenv("PHOTOCURATOR_NO_WINDOW", raising=False)
+    calls.clear()
+    assert launcher.main() == 0
+    assert calls["window"] is True

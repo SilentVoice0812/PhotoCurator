@@ -114,14 +114,19 @@ def start_webview(webview_module, url: str, api: "DesktopApp", debug: bool = Fal
         webview_module.start(debug=debug)
 
 
-def run(port: int = 8760, debug: bool = False) -> int:
-    """启动桌面应用。"""
-    try:
-        import webview  # type: ignore
-    except Exception:
-        print("未安装 pywebview。请执行：pip install pywebview", flush=True)
-        print("或使用浏览器模式：photocurator serve", flush=True)
-        return 2
+def run(port: int = 8760, debug: bool = False, window: bool = True) -> int:
+    """启动桌面应用。
+
+    ``window=False`` 时只起本地服务、不开窗口（冒烟测试 / CI 用）：打包版无法用
+    ``photocurator serve``，没有这个开关就没法在无人值守环境里验证安装包。
+    """
+    if window:
+        try:
+            import webview  # type: ignore
+        except Exception:
+            print("未安装 pywebview。请执行：pip install pywebview", flush=True)
+            print("或使用浏览器模式：photocurator serve", flush=True)
+            return 2
 
     from .server.api import create_app
 
@@ -141,6 +146,17 @@ def run(port: int = 8760, debug: bool = False) -> int:
 
     url = f"http://127.0.0.1:{actual_port}/"
     print(f"PhotoCurator 桌面端启动：{url}", flush=True)
+
+    if not window:
+        print("无窗口模式（PHOTOCURATOR_NO_WINDOW=1），Ctrl+C 退出", flush=True)
+        try:
+            while thread.is_alive():
+                thread.join(timeout=0.5)
+        except KeyboardInterrupt:
+            pass
+        server.should_exit = True
+        thread.join(timeout=5)
+        return 0
 
     api = DesktopApp()
     start_webview(webview, url, api, debug=debug)

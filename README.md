@@ -467,6 +467,16 @@ pyinstaller photocurator.spec --noconfirm --clean
 `clip_text_bank.npz`（48 KB），并剔除 335 MB 的 fp32 基准模型。
 模型缺失或构建环境没装 onnxruntime 时不会报错，打包版自动退回纯启发式分类。
 
+**验证安装包真的用上了 CLIP**（不开窗口、不碰用户数据目录）：
+
+```bash
+.venv/Scripts/python.exe tools/smoke_packaged.py --exe dist_v23/PhotoCurator/PhotoCurator.exe
+```
+
+它用临时 `PHOTOCURATOR_HOME` + 临时源目录（复制几张原图）启动安装包，
+断言 `classifier_status.clip_backend == "clip-onnx"`，再跑一次扫描看分类结果。
+`PHOTOCURATOR_NO_WINDOW=1` 是打包版的无窗口开关（CI / 冒烟测试用）。
+
 如果目标目录正被旧版程序占用，**不要强杀进程**，改用独立输出目录即可：
 
 ```bash

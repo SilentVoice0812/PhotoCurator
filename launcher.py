@@ -64,7 +64,9 @@ def _show_already_running() -> None:
 def main() -> int:
     if not _acquire_single_instance():
         return 2
-    return run(port=8760, debug=False)
+    # PHOTOCURATOR_NO_WINDOW=1：只起本地服务不开窗口（冒烟测试 / CI 验证安装包用）
+    window = os.environ.get("PHOTOCURATOR_NO_WINDOW", "").strip() != "1"
+    return run(port=8760, debug=False, window=window)
 
 
 if __name__ == "__main__":
