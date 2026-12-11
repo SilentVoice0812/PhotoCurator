@@ -35,11 +35,16 @@ from .templates import (
     CLASS_FALLBACK_PROMPT,
     CLASS_NEGATIVE_PROMPTS,
     CLASS_PROMPTS,
+    COS_BINARY_PROMPTS,
+    NO_PERSON_PROMPTS,
+    PERSON_PROMPTS,
+    PORTRAIT_BINARY_PROMPTS,
 )
+from . import person as _person
 
 log = logging.getLogger(__name__)
 
-CLASSIFIER_VERSION = "CLIP-v11"
+CLASSIFIER_VERSION = "CLIP-v12"
 
 #: 分类器判定置信度低于此值时，标记为「待确认」，不强行归类
 LOW_CONFIDENCE = 0.35
@@ -90,6 +95,30 @@ def _yunet_path() -> Path | None:
 #: 0.6 即可稳定检出；0.7 首轮未命中时才用低阈值补检，避免误报花瓣/海报。
 FACE_SCORE_THRESHOLD = 0.7
 FACE_FALLBACK_THRESHOLD = 0.6
+
+#: 人物掩码占比达到该值才认定「画面里有人」。
+#: 阈值由真实图库标定：纯风景/花草的分割占比中位数 0.000（p90 仍 < 0.01），
+#: 而背身 cos、远景合影普遍在 0.15 以上；0.06 留足余量又不会把路人算进来。
+PERSON_MIN_RATIO = 0.06
+
+#: 「主体人物」占比阈值：达到该值才认为人是画面主体（而非路人/误分割）。
+#: 标定依据（真实图库 1227 张）：无脸样本里漫展背身 cos 的 person_ratio
+#: 中位 0.308、p10 0.159；日常摄影的误分割样本中位仅 0.116、p90 0.193。
+#: 取 0.15 可把两者基本分开，且与 head_vivid 组合后纯度 100%。
+PERSON_SUBJECT_RATIO = 0.15
+
+#: 背身/蒙面 cos 的「无脸人物」判据阈值。
+#: head_vivid_ratio 只在人物外接框顶部 22% 内统计高饱和非自然色，
+#: 因此**不需要人脸框**也能看到彩色假发——这是旧判据最大的盲区。
+#: 标定：漫展无脸样本 head_vivid 中位 0.635（p10 0.093），
+#: 日常无脸样本中位 0.060；0.25 之上日常样本最高仅 0.21，零误伤。
+HEAD_VIVID_COS = 0.25
+
+#: CLIP 独立二分（cos vs 普通人像）判定为 cos 的概率阈值。
+#: 标定（真实图库 1227 张）：clip_cos 的 AUC 0.907。配合「有人脸 +
+#: contrast<=0.55」双门控后，0.80 可扶回 57 张漫展 cos 且日常零误判；
+#: 0.70 会多扶 4 张但带进 1 张日常误判，故取 0.80。
+CLIP_COS_BINARY_THRESHOLD = 0.80
 
 
 def _face_detector(score_threshold: float = FACE_SCORE_THRESHOLD):
@@ -223,14 +252,52 @@ def face_boxes(image: Image.Image | "np.ndarray") -> list[tuple[float, float, fl
     的人脸在 0.7 下会漏检（实测 test3/COMIC-20261128 三张人像被判花草），
     而花瓣/海报在两轮下都不会被误检出人脸。
     """
+    boxes, bgr = _face_boxes_with_bgr(image)
+    _LAST_BGR.bgr = bgr
+    return boxes
+
+
+#: 最近一次 :func:`face_boxes` 调用解码出的 BGR 图。
+#: 让 :func:`extract_features` 在调用**公开入口** ``face_boxes``（可被测试/上层替换）
+#: 的同时，仍能复用同一次大图解码的结果去跑人体分割，不必再解一遍。
+_LAST_BGR = threading.local()
+
+
+def _face_boxes_with_bgr(
+    image: Image.Image | "np.ndarray",
+) -> tuple[list[tuple[float, float, float, float]], "np.ndarray | None"]:
+    """返回 ``(归一化人脸框, 正立 BGR 图)``。
+
+    单独暴露 BGR 是为了让 :func:`extract_features` 复用**同一次解码**的结果
+    去跑人体分割——大图解码一次要几十毫秒，再解一遍纯属浪费。
+    """
     try:
         bgr = _to_bgr(image)
         boxes = _detect_face_boxes(bgr, FACE_SCORE_THRESHOLD)
         if not boxes:
             boxes = _detect_face_boxes(bgr, FACE_FALLBACK_THRESHOLD)
-        return boxes
+        return boxes, bgr
     except Exception:
-        return []
+        return [], None
+
+
+def _face_boxes_cached(
+    image: Image.Image | "np.ndarray",
+) -> tuple[list[tuple[float, float, float, float]], "np.ndarray | None"]:
+    """走公开入口 :func:`face_boxes` 取人脸框，并尽量复用它解码出的 BGR 图。
+
+    必须经由 ``face_boxes`` 而不是内部实现：测试与上层会替换该入口来模拟
+    「已检出人脸」，绕过去会让替换失效（曾导致 3 个回归测试失败）。
+    """
+    _LAST_BGR.bgr = None
+    boxes = face_boxes(image)
+    bgr = getattr(_LAST_BGR, "bgr", None)
+    if bgr is None:
+        try:
+            bgr = _to_bgr(image)
+        except Exception:
+            bgr = None
+    return list(boxes), bgr
 
 
 def count_faces(image: Image.Image | "np.ndarray") -> int:
@@ -253,6 +320,13 @@ class ClassificationResult:
     cos_evidence: int = 0
     #: 图像对比度（启发式特征缓存）：v11 CLIP 满置信放行时用于反差门控
     contrast: float = 0.0
+    #: 人体分割占比（PP-HumanSeg）：背身/蒙面/远景 cos 的「有人」硬证据
+    person_ratio: float = 0.0
+    person_support: bool = False
+    #: CLIP 独立二分的结果（0~1），与 9 分类的 softmax 互不干扰：
+    #: 「画面里有人」的概率、「是 cos 而不是普通人像」的概率
+    clip_person: float = 0.0
+    clip_cos: float = 0.0
 
     @property
     def primary(self) -> str:
@@ -268,6 +342,9 @@ class ClassificationResult:
             "backend": self.backend,
             "error": self.error,
             "face_count": self.face_count,
+            "person_ratio": round(self.person_ratio, 4),
+            "clip_person": round(self.clip_person, 4),
+            "clip_cos": round(self.clip_cos, 4),
             "primary": self.primary,
             "confidence": self.confidence,
         }
@@ -314,6 +391,26 @@ class VisualFeatures:
     accessory_score: float = 0.0
     #: 面部区域高饱和像素占比：浓妆（眼影/口红/腮红）显著高于素颜
     makeup_intensity: float = 0.0
+
+    # ---- 人物掩码（PP-HumanSeg）派生特征 ----
+    #: 人物像素占整图比例。背身/蒙面/远景 cos 检不到人脸时，这是唯一的「有人」证据。
+    person_ratio: float = 0.0
+    #: 人物占比是否达到可信阈值（见 :data:`PERSON_MIN_RATIO`）
+    person_support: bool = False
+    #: 最大人物连通块的归一化高度：接近 1 说明是全身/半身，接近 0 说明人在远处
+    person_height: float = 0.0
+    #: 人物区域内「高饱和非自然色」占比：戏服/道具的强证据。
+    #: 与 petal_ratio 的区别是**只在人物掩码内统计**，不会被背景干扰。
+    costume_vivid_ratio: float = 0.0
+    #: 人物区域内显著色相的种类数：日常穿着通常 1~2 种主色，戏服常 3 种以上
+    costume_hue_bins: int = 0
+    #: 人物区域内的边缘密度：蕾丝/盔甲/道具等繁复细节会明显抬高该值
+    costume_edge_density: float = 0.0
+    #: 头部区域（人物外接框顶部）的高饱和非自然色占比。
+    #: **不需要人脸框**，因此能抓到背身 cos 的彩色假发——这是旧判据最大的盲区。
+    head_vivid_ratio: float = 0.0
+    #: 头部区域的高亮像素占比：抓银白/浅金假发（背身时同样有效）
+    head_bright_ratio: float = 0.0
 
 
 def extract_features(img: Image.Image) -> VisualFeatures:
@@ -374,7 +471,8 @@ def extract_features(img: Image.Image) -> VisualFeatures:
 
     # 真实人脸（YuNet，OpenCV Zoo）：一次检测同时拿到数量 + 归一化框。
     # 框信息用于区分「人像特写」与「Cos 全身展示」，并估计发区颜色。
-    boxes = face_boxes(img)
+    # 顺带把同一次解码得到的正立 BGR 图带出来，给人体分割复用（省一次大图解码）。
+    boxes, full_bgr = _face_boxes_cached(img)
     face_count = len(boxes)
     face_support = face_count > 0
     face_scale = 0.0
@@ -473,6 +571,78 @@ def extract_features(img: Image.Image) -> VisualFeatures:
                 np.count_nonzero((acc_edges > 0) & acc_skin) / max(1, acc_skin.size)
             )
 
+    # ---- 人物掩码（PP-HumanSeg）----
+    # 背身 / 蒙面 / 远景 cos 检不到人脸，但人体分割照样能把人抠出来。
+    # 这里除了「有没有人」，还把**服装区域**从背景里分离出来单独统计颜色与纹理，
+    # 避免旧判据用全图 petal_ratio / edge_density 时被背景带偏。
+    person_ratio = 0.0
+    person_support = False
+    person_height = 0.0
+    costume_vivid_ratio = 0.0
+    costume_hue_bins = 0
+    costume_edge_density = 0.0
+    head_vivid_ratio = 0.0
+    head_bright_ratio = 0.0
+    if full_bgr is not None:
+        pmask = _person.person_mask(full_bgr)
+        if pmask is not None:
+            person_ratio = _person.person_ratio(pmask)
+            person_support = person_ratio >= PERSON_MIN_RATIO
+            if person_support:
+                hh, ww = hsv.shape[:2]
+                # 掩码是 192×192，插值回特征图尺寸后与 hsv/gray 同坐标系
+                m = cv2.resize(pmask, (ww, hh), interpolation=cv2.INTER_NEAREST).astype(bool)
+                n_person = int(np.count_nonzero(m))
+                if n_person > 0:
+                    p_hue, p_sat, p_val = hue[m], sat[m], val[m]
+                    # 戏服强证据：人物身上的高饱和非自然色（蓝/青/紫/粉/红/亮金）。
+                    # 注意**不排除肤色**——假发与戏服常落进 YCrCb 肤色椭圆，
+                    # 排除会把最关键的证据一起剔掉（与 hair_nonnatural_ratio 同理）。
+                    vivid_body = (
+                        (((p_hue >= 85) & (p_hue <= 165)) | (p_hue >= 170) | (p_hue <= 12)
+                         | ((p_hue >= 20) & (p_hue <= 40) & (p_val > 150)))
+                        & (p_sat > 60) & (p_val > 80)
+                    )
+                    costume_vivid_ratio = float(np.count_nonzero(vivid_body) / n_person)
+                    # 色相多样性：只看有彩度的像素，按 15° 分 12 桶，
+                    # 占比超过 6% 才算一种主色（过滤噪点与渐变）。
+                    colorful = p_sat > 40
+                    if np.count_nonzero(colorful) > 0.05 * n_person:
+                        hist = np.bincount((p_hue[colorful] // 15).astype(np.int64),
+                                           minlength=12)
+                        costume_hue_bins = int(np.count_nonzero(hist / hist.sum() > 0.06))
+                    # 服装纹理：只在人物掩码内算边缘密度（蕾丝/盔甲/道具会很高）
+                    costume_edge_density = float(
+                        np.count_nonzero((edges > 0) & m) / n_person
+                    )
+                # 头部区域：最大人物连通块外接框的顶部 22%。
+                # 不依赖人脸框，因此背身 cos 的彩色/银白假发也能被看到。
+                bbox = _person.person_bbox(pmask)
+                if bbox is not None:
+                    px, py, pw, ph = bbox
+                    person_height = float(ph)
+                    hx0 = max(0, int(px * ww))
+                    hx1 = min(ww, int((px + pw) * ww))
+                    hy0 = max(0, int(py * hh))
+                    hy1 = min(hh, int((py + 0.22 * ph) * hh))
+                    if hx1 > hx0 and hy1 > hy0:
+                        head_m = m[hy0:hy1, hx0:hx1]
+                        if np.count_nonzero(head_m) > 0:
+                            h_hue = hue[hy0:hy1, hx0:hx1][head_m]
+                            h_sat = sat[hy0:hy1, hx0:hx1][head_m]
+                            h_val = val[hy0:hy1, hx0:hx1][head_m]
+                            head_vivid = (
+                                (((h_hue >= 85) & (h_hue <= 165)) | (h_hue >= 170)
+                                 | (h_hue <= 12))
+                                & (h_sat > 60) & (h_val > 80)
+                            )
+                            head_vivid_ratio = float(
+                                np.count_nonzero(head_vivid) / h_hue.size
+                            )
+                            head_bright_ratio = float(
+                                np.count_nonzero(h_val > 170) / h_hue.size
+                            )
+
     if not face_support and skin_ratio > 0.05:
         # 低清/合成人像 YuNet 可能检不出，但肤色会形成一个居中的大椭圆连通块。
         # 硬约束：大片绿色背景 + 花瓣色块时，该椭圆几乎一定是单朵粉花而非人脸
@@ -521,12 +691,27 @@ def extract_features(img: Image.Image) -> VisualFeatures:
         hair_nonnatural_ratio=hair_nonnatural_ratio,
         accessory_score=accessory_score,
         makeup_intensity=makeup_intensity,
+        person_ratio=person_ratio,
+        person_support=person_support,
+        person_height=person_height,
+        costume_vivid_ratio=costume_vivid_ratio,
+        costume_hue_bins=costume_hue_bins,
+        costume_edge_density=costume_edge_density,
+        head_vivid_ratio=head_vivid_ratio,
+        head_bright_ratio=head_bright_ratio,
     )
 
 
-def heuristic_classify(img: Image.Image) -> ClassificationResult:
-    """基于可解释特征的启发式分类。"""
-    f = extract_features(img)
+def heuristic_classify(
+    img: Image.Image | None = None,
+    features: VisualFeatures | None = None,
+) -> ClassificationResult:
+    """基于可解释特征的启发式分类。
+
+    ``features`` 可传入已提取的特征（评测/重判时避免重复跑模型）；
+    不传则现场从 ``img`` 提取。
+    """
+    f = features if features is not None else extract_features(img)  # type: ignore[arg-type]
     scores: dict[str, float] = {}
 
     # 肤色证据必须有人脸支撑：橙红花瓣、晚霞、车身反光都会落入 YCrCb 肤色区间。
@@ -544,8 +729,10 @@ def heuristic_classify(img: Image.Image) -> ClassificationResult:
     # 因此判成微距或建筑，所以这里对高绿色额外加权。
     green_scene = f.green_ratio > 0.35
     # 有人脸时不做「满屏绿植」加成——否则泼水/树下人像会因背景绿被判成风景。
+    # 人物掩码达标（背身 cos）时同样排除，否则背身 cos 的绿背景会把它拉成风景。
     # 花瓣色块明确时（花草特写）不叠加绿植加成，否则花草会被判成风景
     green_landscape = (green_scene and f.face_count == 0 and not f.face_support
+                       and f.person_ratio < PERSON_SUBJECT_RATIO
                        and f.petal_ratio <= 0.04)
     scores["landscape"] = (
         0.10 + f.sky_ratio * 1.5 + f.green_ratio * 1.2 + f.saturation * 0.6
@@ -608,6 +795,34 @@ def heuristic_classify(img: Image.Image) -> ClassificationResult:
         scores["architecture"] -= 1.00
         scores["night"] -= 0.80
         scores["street"] -= 0.80
+
+    # 2a) 人物掩码证据（PP-HumanSeg）：**检不到人脸也能确认画面里有人**。
+    #     背身 cos、蒙面/头盔、全身远景这三类照片 YuNet 必然漏检，旧判据因此
+    #     认为「画面里没有人」，风景/花草/夜景的加成全部生效——实测漫展目录里
+    #     有 15 张背身 cos 被判成风景。
+    #     阈值取 PERSON_SUBJECT_RATIO（0.15）：日常摄影的误分割占比中位仅 0.116，
+    #     而背身 cos 中位 0.308，用它当「主体人物」硬证据不会误伤风景照。
+    has_person = f.person_ratio >= PERSON_SUBJECT_RATIO
+    if has_person and not has_face:
+        scores["portrait"] += 0.90
+        scores["cos"] += 0.30
+        scores["general"] -= 0.30
+        scores["landscape"] -= 1.60
+        scores["flower"] -= 0.80
+        scores["architecture"] -= 0.80
+        scores["night"] -= 0.60
+        scores["street"] -= 0.60
+    # 2b) 背身 cos 的彩色假发：头部区域（人物外接框顶部 22%）的高饱和非自然色。
+    #     该特征不依赖人脸框，因此是背身/蒙面 cos 唯一可靠的戏服证据。
+    #     标定：漫展无脸样本中位 0.635，日常无脸样本最高仅 0.21 → 0.25 零误伤。
+    #     前提与标定口径一致：**既没有 YuNet 人脸，也没有肤色连通块兜底证据**
+    #     （face_support）。否则素色背景的普通人像会被这条规则抢走——
+    #     合成人像回归测试正是这样失败的。
+    if (f.face_count == 0 and not f.face_support
+            and has_person and f.head_vivid_ratio >= HEAD_VIVID_COS):
+        scores["cos"] += 1.70
+        scores["portrait"] -= 1.10
+        scores["general"] -= 0.30
 
     # 2) Cos 判据（v9）：在 623 张漫展 Cos + 1067 张车展人像上标定。
     #    早期只在 17 张小样本上调阈值，真实数据上 Cos 召回 74%、人像误判 47%，
@@ -707,7 +922,7 @@ def heuristic_classify(img: Image.Image) -> ClassificationResult:
     #    必须在没有任何人物证据时才加成 —— 户外 cos 人像同样有亮天空和绿背景，
     #    旧版不加这个前提，导致 7 张人像被强行判成风景。
     if (f.sky_ratio > 0.08 and f.green_ratio > 0.10
-            and f.face_count == 0 and not f.face_support):
+            and f.face_count == 0 and not f.face_support and not has_person):
         scores["landscape"] += 1.05
         scores["architecture"] -= 0.45
         scores["night"] -= 0.40
@@ -716,7 +931,7 @@ def heuristic_classify(img: Image.Image) -> ClassificationResult:
 
     # 4) 建筑：规则网格（高边缘密度）+ 无肤色 + 有天空 + 无大片绿色/人脸
     if (f.edge_density > 0.03 and f.skin_ratio < 0.05 and f.sky_ratio > 0.05
-            and not green_scene and f.face_count == 0):
+            and not green_scene and f.face_count == 0 and not has_person):
         scores["architecture"] += 0.95
         scores["landscape"] -= 0.35
         scores["street"] -= 0.45
@@ -793,7 +1008,42 @@ def heuristic_classify(img: Image.Image) -> ClassificationResult:
         categories=top, backend="heuristic",
         face_count=f.face_count, face_support=f.face_support,
         cos_evidence=cos_evidence, contrast=f.contrast,
+        person_ratio=f.person_ratio, person_support=f.person_support,
     )
+
+
+def person_crop(img: Image.Image) -> Image.Image | None:
+    """按人物掩码裁出主体区域，供 CLIP 做 cos/portrait 二分复判。
+
+    为什么需要裁剪：漫展 cos 的背景（展厅货架、观众、灯光）语义很强，
+    CLIP 在整图上容易被背景带偏成 street/night；把背景裁掉只看服装与发型，
+    「戏服 vs 日常穿着」的区分度会明显提高。
+
+    返回 ``None`` 表示没有可信的人物区域（调用方应回退到整图）。
+    """
+    try:
+        boxes, bgr = _face_boxes_cached(img)
+        if bgr is None:
+            return None
+        pmask = _person.person_mask(bgr)
+        bbox = _person.person_bbox(pmask)
+        if bbox is None or _person.person_ratio(pmask) < PERSON_MIN_RATIO:
+            return None
+        x, y, w, h = bbox
+        hh, ww = bgr.shape[:2]
+        # 上下各留 6% 余量：假发/头饰与裙摆是 cos 的关键证据，不能被裁掉
+        pad_y, pad_x = 0.06 * h, 0.04 * w
+        x0 = max(0, int((x - pad_x) * ww))
+        y0 = max(0, int((y - pad_y) * hh))
+        x1 = min(ww, int((x + w + pad_x) * ww))
+        y1 = min(hh, int((y + h + pad_y) * hh))
+        if x1 - x0 < 16 or y1 - y0 < 16:
+            return None
+        work = _oriented_rgb(img)
+        sx, sy = work.width / ww, work.height / hh
+        return work.crop((int(x0 * sx), int(y0 * sy), int(x1 * sx), int(y1 * sy)))
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -819,6 +1069,30 @@ class ClipClassifier:
         self._probed = False
         self._lock = threading.Lock()
 
+    def _encode_prompts(self, model, tokenize, groups: list[tuple[str, ...]]):
+        """把「每组若干条提示」编码成「每组一个集成向量」。
+
+        集成做法与 OpenAI CLIP 官方笔记一致：组内每条提示各自 L2 归一化 →
+        取平均 → 再次 L2 归一化。平均后再归一化是必须的，否则组间相似度尺度
+        不可比（提示条数多的组模长会偏大）。
+        """
+        import torch
+
+        flat: list[str] = []
+        spans: list[tuple[int, int]] = []
+        for group in groups:
+            start = len(flat)
+            flat.extend(group)
+            spans.append((start, len(flat)))
+        with torch.no_grad():
+            feats = model.encode_text(tokenize(flat))
+            feats = feats / feats.norm(dim=-1, keepdim=True)
+        out = []
+        for start, end in spans:
+            vec = feats[start:end].mean(dim=0)
+            out.append(vec / vec.norm())
+        return torch.stack(out, dim=0)
+
     def _probe(self) -> None:
         self._probed = True
         try:
@@ -843,27 +1117,31 @@ class ClipClassifier:
                 )
             model.eval()
 
-            # 文本特征一次性编码并缓存：
-            #   索引 0..n-1 → 各具体类别的正向提示
-            #   索引 n..2n-1 → 各具体类别的反向提示（用于抑制误分类）
-            #   索引 2n    → 通用兜底提示（不与具体类别竞争）
+            # 三组互相独立的文本库，各自做 prompt ensembling：
+            #   1) 9 分类：正向 n 条 + 反向 n 条 + 通用兜底 1 条
+            #   2) 人物门控：有人 / 无人
+            #   3) cos 二分：cos / 普通人像
+            # 分开建库是为了避免不同标签组在同一个 softmax 里互相干扰。
             self._class_keys = list(CLASS_PROMPTS.keys())
-            texts: list[str] = []
+            n = len(self._class_keys)
+            scene_groups: list[tuple[str, ...]] = []
             for key in self._class_keys:
-                texts.append(CLASS_PROMPTS[key])
+                scene_groups.append(tuple(CLASS_PROMPTS[key]))
             for key in self._class_keys:
-                texts.append(CLASS_NEGATIVE_PROMPTS.get(key, ""))
-            texts.append(CLASS_FALLBACK_PROMPT)
+                scene_groups.append(tuple(CLASS_NEGATIVE_PROMPTS.get(key, ())) or ("",))
+            scene_groups.append((CLASS_FALLBACK_PROMPT,))
 
-            with torch.no_grad():
-                tokens = tokenize(texts)
-                feats = model.encode_text(tokens)
-                feats = feats / feats.norm(dim=-1, keepdim=True)
+            self._text_features = self._encode_prompts(model, tokenize, scene_groups)
+            self._person_features = self._encode_prompts(
+                model, tokenize, [PERSON_PROMPTS, NO_PERSON_PROMPTS]
+            )
+            self._cos_features = self._encode_prompts(
+                model, tokenize, [COS_BINARY_PROMPTS, PORTRAIT_BINARY_PROMPTS]
+            )
 
             self._model = model
             self._preprocess = preprocess
             self._tokenizer = tokenize
-            self._text_features = feats
             self._error = None
         except Exception as exc:
             self._error = f"{type(exc).__name__}: {exc}"[:300]
@@ -884,7 +1162,7 @@ class ClipClassifier:
                     self._probe()
         return self._error
 
-    def classify(self, img: Image.Image) -> ClassificationResult:
+    def classify(self, img: Image.Image, crop: Image.Image | None = None) -> ClassificationResult:
         """CLIP zero-shot 分类（两阶段：具体类别竞争 → 通用兜底）。
 
         **为什么通用类别不参与竞争**：如果把 "a general photograph" 和具体类别
@@ -892,6 +1170,9 @@ class ClipClassifier:
         10/16 里的 6/16）。所以这里先在**具体类别之间**竞争，再用通用提示做
         阈值判断：只有当最优具体类别的绝对相似度明显高于通用提示时，才判定为
         具体类别，否则落到 general。
+
+        ``crop`` 可选：传入人物区域裁剪图，用于 cos/portrait 二分（见
+        :meth:`_binary_prob`），9 分类仍用整图，避免裁掉场景信息。
         """
         if not self.available:
             return ClassificationResult(categories=[], backend="unavailable", error=self.error)
@@ -905,6 +1186,17 @@ class ClipClassifier:
                 feat = feat / feat.norm(dim=-1, keepdim=True)
                 # 与所有提示的余弦相似度（未做 softmax，保留原始尺度）
                 sims = (feat @ self._text_features.T).squeeze(0)
+                # 两个独立二分：有人/无人、cos/普通人像。
+                # 与 9 分类分开算，避免「背景像展厅」这类无关标签抢走概率。
+                person_p = self._binary_prob(feat, self._person_features)
+                cos_feat = feat
+                if crop is not None:
+                    # 人物区域裁剪后复判：把背景（展厅货架、观众）裁掉，
+                    # 只看服装与发型，这是 cos/portrait 二分最有效的输入。
+                    ct = self._preprocess(crop).unsqueeze(0)
+                    cf = self._model.encode_image(ct)
+                    cos_feat = cf / cf.norm(dim=-1, keepdim=True)
+                cos_p = self._binary_prob(cos_feat, self._cos_features)
 
             pos = sims[:n]                      # 各具体类别正向提示
             neg = sims[n:2 * n]                  # 各具体类别反向提示
@@ -939,7 +1231,7 @@ class ClipClassifier:
             if advantage < 1.05 or confidence < 0.30:
                 return ClassificationResult(
                     categories=[("general", 0.35), (self._class_keys[best_i], 0.3)],
-                    backend="clip",
+                    backend="clip", clip_person=person_p, clip_cos=cos_p,
                 )
 
             top = [
@@ -947,11 +1239,22 @@ class ClipClassifier:
                 (self._class_keys[order[1]], float(np.clip(1.0 - confidence, 0.05, 0.6)))
                 if n > 1 else ("general", 0.3),
             ]
-            return ClassificationResult(categories=top, backend="clip")
+            return ClassificationResult(
+                categories=top, backend="clip",
+                clip_person=person_p, clip_cos=cos_p,
+            )
         except Exception as exc:
             return ClassificationResult(
                 categories=[], backend="error", error=f"{type(exc).__name__}: {exc}"[:300]
             )
+
+    @staticmethod
+    def _binary_prob(feat, bank, temperature: float = 25.0) -> float:
+        """两组提示做 softmax，返回第一组的概率。"""
+        sims = (feat @ bank.T).squeeze(0)
+        arr = np.asarray(sims.tolist(), dtype=np.float64)
+        exp = np.exp((arr - arr.max()) * temperature)
+        return float(exp[0] / exp.sum())
 
     def embed(self, img: Image.Image) -> list[float] | None:
         """取 CLIP 图像向量（用于语义相似度聚类）。"""
@@ -1009,7 +1312,14 @@ def classify_image(img: Image.Image, prefer_clip: bool = True) -> Classification
     if not clip.available:
         return heuristic
 
-    clip_res = clip.classify(img)
+    # 人物区域裁剪图：只给 cos/portrait 二分用，9 分类仍用整图（保留场景信息）。
+    # 漫展 cos 的背景（展厅货架、观众、灯光）语义很强，整图上 CLIP 容易被带偏。
+    # 兼容只接受单参数的 classify 替身（测试/外部替换），裁剪不可用时退回整图。
+    crop = person_crop(img)
+    try:
+        clip_res = clip.classify(img, crop)
+    except TypeError:
+        clip_res = clip.classify(img)
     if not clip_res.categories:
         return heuristic
 
@@ -1040,6 +1350,24 @@ def classify_image(img: Image.Image, prefer_clip: bool = True) -> Classification
         return ClassificationResult(
             categories=[(fallback, max(heur_conf, 0.55))] + clip_res.categories[1:],
             backend="clip+heuristic", face_count=heuristic.face_count,
+        )
+
+    # v12: CLIP **独立二分**扶回 cos。9 分类 softmax 里 cos 常被 portrait 抢走
+    # （实测漫展有 142 张 cos 被启发式/9 分类判成人像），但把「cos vs 普通人像」
+    # 单独拿出来做二分、并改用**人物区域裁剪图**作输入后，区分度大幅提高：
+    # 真实图库 1227 张实测 clip_cos 的 AUC 达 0.907（9 分类置信度仅 0.663）。
+    # 阈值由离线标定确定：clip_cos>=0.80 且「有人脸 + 中低反差」时，
+    # 扶回 57 张漫展 cos 而日常摄影零误判（纯度 100%）；
+    # 放宽到 0.70 会多扶 4 张但带进 1 张日常误判。
+    if (heur_cat != "cos" and clip_res.clip_cos >= CLIP_COS_BINARY_THRESHOLD
+            and heuristic.face_count > 0 and heuristic.contrast <= 0.55):
+        return ClassificationResult(
+            categories=[("cos", max(clip_res.clip_cos, CLIP_COS_BINARY_THRESHOLD))]
+            + heuristic.categories[1:3],
+            backend="clip+heuristic", face_count=heuristic.face_count,
+            cos_evidence=heuristic.cos_evidence, contrast=heuristic.contrast,
+            person_ratio=heuristic.person_ratio,
+            clip_person=clip_res.clip_person, clip_cos=clip_res.clip_cos,
         )
 
     # v11: CLIP 满置信 Cos 放行。40 张车展实测 CLIP 误判 Cos 的置信度全部

@@ -512,3 +512,133 @@ def test_clip_full_confidence_cos_blocked_by_high_contrast(monkeypatch: pytest.M
     monkeypatch.setattr("photocurator.scoring.classifier._CLIP", FakeClip())
     res = classify_image(make_portrait())
     assert res.primary == "portrait", f"实际 {res.primary}"
+
+
+# ---------------------------------------------------------------------------
+# v12：人物掩码（PP-HumanSeg）与 CLIP 独立二分
+# ---------------------------------------------------------------------------
+def _features(**kw):
+    """构造一份 VisualFeatures（只填关心的字段，其余走中性默认值）。"""
+    from photocurator.scoring.classifier import VisualFeatures
+
+    base = dict(
+        mean_rgb=(128.0, 128.0, 128.0), saturation=0.25, brightness=0.5,
+        contrast=0.4, warm_ratio=0.1, edge_density=0.05, face_like=0.0,
+        sky_ratio=0.0, green_ratio=0.0, dark_ratio=0.05,
+        highlight_ratio=0.05, petal_ratio=0.0, skin_ratio=0.0,
+    )
+    base.update(kw)
+    return VisualFeatures(**base)
+
+
+def test_back_view_cos_rescued_by_person_mask() -> None:
+    """v12：背身 cos（无脸）靠人物掩码 + 头部彩色假发判为 cos。
+
+    回归真实案例：COMIC-20261128 的 15 张背身 cos 检不到人脸，
+    旧判据认为「画面里没有人」，风景加成生效后全部被判成 landscape。
+    """
+    res = heuristic_classify(features=_features(
+        face_count=0, face_support=False,
+        person_ratio=0.35, person_support=True, person_height=0.88,
+        head_vivid_ratio=0.64, costume_vivid_ratio=0.22,
+        sky_ratio=0.30, green_ratio=0.05, saturation=0.13, contrast=0.40,
+    ))
+    assert res.primary == "cos", f"实际 {res.primary}（{res.categories[:3]}）"
+
+
+def test_person_mask_does_not_turn_plain_scene_into_person() -> None:
+    """反向回归：分割占比达标但头部没有彩色假发时，不得判成 cos。"""
+    res = heuristic_classify(features=_features(
+        face_count=0, face_support=False,
+        person_ratio=0.20, person_support=True, person_height=0.60,
+        head_vivid_ratio=0.05, sky_ratio=0.35, green_ratio=0.30,
+    ))
+    assert res.primary != "cos", f"实际 {res.primary}（{res.categories[:3]}）"
+
+
+def test_face_support_blocks_back_view_cos_rule() -> None:
+    """v12 回归：已有肤色人脸兜底证据时，不得走「背身 cos」规则。
+
+    否则素色背景的普通人像会被这条规则抢走（曾导致 3 个回归测试失败）。
+    """
+    res = heuristic_classify(features=_features(
+        face_count=0, face_support=True,
+        person_ratio=0.38, person_support=True,
+        head_vivid_ratio=0.99, skin_ratio=0.20,
+    ))
+    assert res.primary != "cos", f"实际 {res.primary}（{res.categories[:3]}）"
+
+
+def test_clip_binary_rescues_cos_from_portrait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """v12：CLIP 独立二分高分时，把被判成人像的 cos 扶回 cos。"""
+    heur = ClassificationResult(
+        categories=[("portrait", 0.6), ("cos", 0.3)],
+        face_count=1, face_support=True, cos_evidence=1, contrast=0.42,
+    )
+    monkeypatch.setattr("photocurator.scoring.classifier.heuristic_classify", lambda _: heur)
+
+    class FakeClip:
+        @property
+        def available(self) -> bool:
+            return True
+
+        def classify(self, _img, _crop=None) -> ClassificationResult:
+            return ClassificationResult(
+                categories=[("portrait", 0.9), ("cos", 0.1)],
+                clip_person=0.80, clip_cos=0.90,
+            )
+
+    monkeypatch.setattr("photocurator.scoring.classifier._CLIP", FakeClip())
+    monkeypatch.setattr("photocurator.scoring.classifier.person_crop", lambda _: None)
+    res = classify_image(make_portrait())
+    assert res.primary == "cos", f"实际 {res.primary}"
+
+
+def test_clip_binary_blocked_by_high_contrast(monkeypatch: pytest.MonkeyPatch) -> None:
+    """v12 回归：高反差（展厅灯光）下 CLIP 二分不得扶回 cos。"""
+    heur = ClassificationResult(
+        categories=[("portrait", 0.6), ("cos", 0.3)],
+        face_count=1, face_support=True, cos_evidence=1, contrast=0.62,
+    )
+    monkeypatch.setattr("photocurator.scoring.classifier.heuristic_classify", lambda _: heur)
+
+    class FakeClip:
+        @property
+        def available(self) -> bool:
+            return True
+
+        def classify(self, _img, _crop=None) -> ClassificationResult:
+            return ClassificationResult(
+                categories=[("portrait", 0.9), ("cos", 0.1)],
+                clip_person=0.80, clip_cos=0.95,
+            )
+
+    monkeypatch.setattr("photocurator.scoring.classifier._CLIP", FakeClip())
+    monkeypatch.setattr("photocurator.scoring.classifier.person_crop", lambda _: None)
+    res = classify_image(make_portrait())
+    assert res.primary == "portrait", f"实际 {res.primary}"
+
+
+def test_clip_binary_blocked_without_face(monkeypatch: pytest.MonkeyPatch) -> None:
+    """v12 回归：没有真实人脸时，CLIP 二分不得把照片扶成 cos。"""
+    heur = ClassificationResult(
+        categories=[("landscape", 0.6), ("cos", 0.2)],
+        face_count=0, face_support=False, cos_evidence=0, contrast=0.30,
+    )
+    monkeypatch.setattr("photocurator.scoring.classifier.heuristic_classify", lambda _: heur)
+
+    class FakeClip:
+        @property
+        def available(self) -> bool:
+            return True
+
+        def classify(self, _img, _crop=None) -> ClassificationResult:
+            return ClassificationResult(
+                categories=[("landscape", 0.9)],
+                clip_person=0.30, clip_cos=0.95,
+            )
+
+    monkeypatch.setattr("photocurator.scoring.classifier._CLIP", FakeClip())
+    monkeypatch.setattr("photocurator.scoring.classifier.person_crop", lambda _: None)
+    res = classify_image(make_portrait())
+    assert res.primary != "cos", f"实际 {res.primary}"

@@ -91,35 +91,108 @@ TEMPLATES: dict[str, CategoryTemplate] = {
                     hints=("未识别到明确题材，按通用标准评分",)),
 }
 
-#: CLIP zero-shot 分类用的类别 → 中文提示模板
+#: CLIP zero-shot 分类用的类别 → 提示模板（**每类多条，做 prompt ensembling**）。
+#:
 #: 每条提示都写成「明确的视觉特征」，而不是题材名字 —— CLIP 对具体场景描述
 #: 的响应远好于抽象类别词（实测：写 "a portrait photo of a person's face"
 #: 比写 "portrait" 准确率高得多）。
-CLASS_PROMPTS: dict[str, str] = {
-    "landscape": "a wide landscape photograph of mountains and sky, outdoor nature scenery, no people",
-    "portrait": "a close-up portrait photograph of one person's face and head, studio portrait, face filling the frame",
-    "cos": "a cosplay portrait of an anime or game character, brightly colored wig or ornate hair accessory, elaborate theatrical costume, heavy dramatic makeup, colored contact lenses with non-brown iris, convention cosplay photography",
-    "street": "a candid street photograph of everyday life in a city, pedestrians and shops, documentary photography",
-    "architecture": "an architectural photograph of buildings and geometric structures, facade with windows",
-    "night": "a night photograph of a city at night, dark scene lit by neon signs and street lamps",
-    "macro": "an extreme macro photograph of a single insect or small object filling the whole frame with microscopic detail",
-    "flower": "a photograph of flowers blooming on a plant, colorful petals and green leaves, floral close-up in a garden",
-    "vehicle": "an automotive photograph of a car or motorcycle, vehicle with wheels, car showroom or road scene, clear body shape",
+#:
+#: 为什么每类要写多条：单条提示对措辞极其敏感，一条写得不好就会把边界样本
+#: 判反。OpenAI CLIP 官方的 Prompt_Engineering_for_ImageNet 笔记用 80 条模板
+#: 集成，ImageNet top-1 比单模板高 3.5 个百分点。这里每类 3~5 条，编码后
+#: 先各自 L2 归一化、再取平均并重新归一化（见 ClipClassifier._probe）。
+CLASS_PROMPTS: dict[str, tuple[str, ...]] = {
+    "landscape": (
+        "a wide landscape photograph of mountains and sky, outdoor nature scenery, no people",
+        "a scenic nature photograph of a valley, lake or forest, wide angle, nobody in frame",
+        "a travel landscape photo of open countryside under a big sky, no people",
+    ),
+    "portrait": (
+        "a close-up portrait photograph of one person's face and head, studio portrait, face filling the frame",
+        "a casual portrait photo of a person in everyday clothes with natural hair",
+        "a beauty portrait of a woman with natural black hair and light makeup",
+        "a fashion portrait of a model in a dress, natural hair color, posed",
+    ),
+    "cos": (
+        "a cosplay portrait of an anime or game character, brightly colored wig or ornate hair accessory, elaborate theatrical costume, heavy dramatic makeup, colored contact lenses with non-brown iris, convention cosplay photography",
+        "a cosplayer wearing a fantasy character costume with armor, cape and props at a comic convention",
+        "a person in a maid outfit or gothic lolita dress with a wig and hair accessories, cosplay",
+        "a cosplayer with dyed pink, blue, silver or blonde hair holding a prop weapon, anime convention",
+        "a group of cosplayers in anime character costumes posing together at a convention",
+    ),
+    "street": (
+        "a candid street photograph of everyday life in a city, pedestrians and shops, documentary photography",
+        "a street scene with people walking on a sidewalk, urban documentary photo",
+        "a candid photo of city life, passers-by and street vendors",
+    ),
+    "architecture": (
+        "an architectural photograph of buildings and geometric structures, facade with windows",
+        "a photo of a modern building exterior with repeating geometric patterns",
+        "an urban architecture photo of bridges, towers or concrete structures",
+    ),
+    "night": (
+        "a night photograph of a city at night, dark scene lit by neon signs and street lamps",
+        "a dark night scene with glowing lights and illuminated signage",
+        "a low-light photo of city streets after dark with bokeh lights",
+    ),
+    "macro": (
+        "an extreme macro photograph of a single insect or small object filling the whole frame with microscopic detail",
+        "a macro close-up of a tiny subject with shallow depth of field",
+        "an extreme close-up photo of a small object showing fine surface texture",
+    ),
+    "flower": (
+        "a photograph of flowers blooming on a plant, colorful petals and green leaves, floral close-up in a garden",
+        "a close-up photo of a single flower with petals and a blurred green background",
+        "a garden photo of blossoms and foliage, no people",
+    ),
+    "vehicle": (
+        "an automotive photograph of a car or motorcycle, vehicle with wheels, car showroom or road scene, clear body shape",
+        "a photo of a car on display at an auto show with shiny bodywork",
+        "a vehicle photo showing a complete car body and wheels",
+    ),
 }
 
 #: 反向提示（用于抑制误分类）。
 #: 每条反向提示会**同时**应用到所有类别上，用 softmax 前的相似度做减法，
 #: 这样「通用照片」不会因为缺少判别性特征而落到任意一个具体类别上。
-CLASS_NEGATIVE_PROMPTS: dict[str, str] = {
-    "landscape": "a portrait of a person, a close-up of a face, a screenshot, a cartoon drawing",
-    "portrait": "a wide landscape, a building, an empty room, a landscape panorama, a text document",
-    "cos": "a plain daily portrait without costume, an elegant evening gown or red dress fashion portrait, a natural black hair beauty shot, a landscape photo, a screenshot",
-    "street": "a studio product shot, a posed indoor portrait, a plain sky, a screenshot",
-    "architecture": "a person close-up, a nature landscape, food photography, a pet portrait",
-    "night": "a daytime outdoor scene, a bright studio photograph, a plain wall",
-    "macro": "a wide-angle landscape, a full-body photo, a distant subject, a plain wall",
-    "flower": "a portrait of a person, a car, a building facade, a sunset sky, a screenshot",
-    "vehicle": "a person portrait, a building facade, a landscape panorama, a flower close-up",
+CLASS_NEGATIVE_PROMPTS: dict[str, tuple[str, ...]] = {
+    "landscape": (
+        "a portrait of a person, a close-up of a face, a screenshot, a cartoon drawing",
+        "a photo of a person standing in the foreground",
+    ),
+    "portrait": (
+        "a wide landscape, a building, an empty room, a landscape panorama, a text document",
+        "a photo of scenery with nobody in it",
+    ),
+    "cos": (
+        "a plain daily portrait without costume, an elegant evening gown or red dress fashion portrait, a natural black hair beauty shot, a landscape photo, a screenshot",
+        "a car show model in a dress, natural hair, no costume",
+        "a casual snapshot of a person in ordinary street clothes",
+    ),
+    "street": (
+        "a studio product shot, a posed indoor portrait, a plain sky, a screenshot",
+        "a close-up portrait of one person posing for the camera",
+    ),
+    "architecture": (
+        "a person close-up, a nature landscape, food photography, a pet portrait",
+        "a photo of a person in costume",
+    ),
+    "night": (
+        "a daytime outdoor scene, a bright studio photograph, a plain wall",
+        "a well-lit indoor convention hall",
+    ),
+    "macro": (
+        "a wide-angle landscape, a full-body photo, a distant subject, a plain wall",
+        "a portrait of a person",
+    ),
+    "flower": (
+        "a portrait of a person, a car, a building facade, a sunset sky, a screenshot",
+        "a person wearing a costume",
+    ),
+    "vehicle": (
+        "a person portrait, a building facade, a landscape panorama, a flower close-up",
+        "a person standing next to a car",
+    ),
 }
 
 #: 通用提示：仅用于判断「这张照片是否真的属于某个具体类别」，
@@ -128,6 +201,51 @@ CLASS_NEGATIVE_PROMPTS: dict[str, str] = {
 #: （实测准确率仅 6/16）。这里把它改成**判别提示**：
 #: 一张真正属于某类的照片，与该类正向提示的相似度应显著高于这条通用提示。
 CLASS_FALLBACK_PROMPT = "a random photo of an unrelated everyday subject"
+
+# ---------------------------------------------------------------------------
+# 分阶段判别用的独立提示组
+# ---------------------------------------------------------------------------
+# 做法参考同类项目的经验：把「有没有人」「是不是 cos」这类**二元判别**从
+# 9 分类的 softmax 里拆出来单独跑。原因是不同标签组的相似度尺度差异很大，
+# 混在同一个 softmax 里会互相干扰——一张漫展 cos 照在 9 分类里可能因为
+# 「背景像展厅」输给 street，但单独做 cos/portrait 二分时优势非常明显。
+
+#: 「画面里有人」的正向提示
+PERSON_PROMPTS: tuple[str, ...] = (
+    "a photograph of a person",
+    "a photo containing a human being in the frame",
+    "a portrait of a man or a woman",
+    "a photo of people standing or posing",
+    "a full-body photo of a person in clothes",
+)
+
+#: 「画面里没有人」的正向提示
+NO_PERSON_PROMPTS: tuple[str, ...] = (
+    "a photograph of scenery with no people at all",
+    "an empty landscape photo with nobody in frame",
+    "a close-up photo of an object or plant with no people",
+    "a photo of flowers, buildings or nature without any person",
+)
+
+#: cos 判别的正向提示（与 :data:`PORTRAIT_BINARY_PROMPTS` 做二分）
+COS_BINARY_PROMPTS: tuple[str, ...] = (
+    "a cosplayer dressed as an anime or game character with a colorful wig",
+    "a person wearing an elaborate character costume with props and accessories",
+    "a cosplayer with dyed hair, hair ornaments and heavy stage makeup at a comic convention",
+    "a person in a fantasy armor, maid dress or uniform costume posing for a photo",
+    "a cosplayer seen from behind showing long colorful hair and a detailed costume",
+    "a person holding a prop sword, staff or fake weapon in costume",
+)
+
+#: 普通人像判别的正向提示
+PORTRAIT_BINARY_PROMPTS: tuple[str, ...] = (
+    "a casual portrait of a person in everyday clothes with natural hair",
+    "a fashion photo of a model in a dress or suit, natural hair color",
+    "a studio portrait of a person with natural black or brown hair and light makeup",
+    "a natural light portrait of a person in ordinary modern clothing",
+    "a beauty shot of a woman with natural hair and minimal makeup",
+    "a car show model posing next to a vehicle in a dress",
+)
 
 #: 中文显示名
 CATEGORY_LABELS: dict[str, str] = {k: t.label for k, t in TEMPLATES.items()}

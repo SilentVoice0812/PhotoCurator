@@ -11,6 +11,8 @@ weights/
 *.onnx
 # YuNet 人脸检测模型仅 228 KB，必须随仓库分发：花瓣/晚霞的肤色误判门控依赖它
 !photocurator/assets/face_detection_yunet_2023mar.onnx
+# PP-HumanSeg 人体分割模型（6 MB）：背身/蒙面 cos 检不到人脸时的「有没有人」硬证据
+!photocurator/assets/human_segmentation_pphumanseg_2023mar.onnx
 *.pth
 *.pt
 *.safetensors
