@@ -642,3 +642,122 @@ def test_clip_binary_blocked_without_face(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr("photocurator.scoring.classifier.person_crop", lambda _: None)
     res = classify_image(make_portrait())
     assert res.primary != "cos", f"实际 {res.primary}"
+
+
+# ---------------------------------------------------------------------------
+# CLIP 后处理与 ONNX 后端（桌面安装包用）
+# ---------------------------------------------------------------------------
+
+def test_clip_preprocess_shape_and_normalisation() -> None:
+    """ONNX 后端的预处理：224×224、CHW、CLIP 均值方差归一化。"""
+    from photocurator.scoring.classifier import _clip_preprocess
+
+    img = Image.new("RGB", (640, 480), (128, 128, 128))
+    arr = _clip_preprocess(img)
+    assert arr.shape == (1, 3, 224, 224)
+    assert arr.dtype == np.float32
+    # 纯灰 128 → (0.502 - mean) / std，三通道各自不同但都是有限值
+    assert np.isfinite(arr).all()
+    assert abs(float(arr[0, 0].mean()) - (128 / 255 - 0.48145466) / 0.26862954) < 1e-4
+
+
+def test_clip_preprocess_crops_centre_of_non_square() -> None:
+    """短边缩放 + 中心裁剪：竖图应保留中间一条，而不是拉伸变形。"""
+    from photocurator.scoring.classifier import _clip_preprocess
+
+    img = Image.new("RGB", (200, 400), (0, 0, 0))
+    ImageDraw.Draw(img).rectangle([0, 0, 200, 80], fill=(255, 255, 255))
+    arr = _clip_preprocess(img)
+    # 缩放后 224×448，中心裁剪取 y∈[112, 336)；顶部白条只到 y≈90，应被整条裁掉
+    assert float(arr.max()) < 1.0
+
+
+def test_clip_prompt_hash_tracks_templates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """改提示模板必须改变 hash —— 否则会拿旧文本库算出错误分类。"""
+    from photocurator.scoring import classifier as clf
+
+    before = clf.clip_prompt_hash()
+    monkeypatch.setattr(clf, "CLASS_FALLBACK_PROMPT", "a totally different fallback prompt")
+    assert clf.clip_prompt_hash() != before
+
+
+def test_clip_decide_falls_back_to_general_on_tie() -> None:
+    """top1/top2 势均力敌时落 general，不强行归类。"""
+    from photocurator.scoring.classifier import _clip_decide
+
+    keys = ["portrait", "landscape"]
+    # 两个类别向量完全相同 → 相似度并列 → advantage=1.0 < 1.05
+    class_features = np.array([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 1.0], [0.0, 1.0]],
+                              dtype=np.float32)
+    person = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    cos = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.float32)
+    feat = np.array([1.0, 0.0], dtype=np.float32)
+
+    res = _clip_decide(keys, class_features, person, cos, feat, feat)
+    assert res.primary == "general"
+    assert 0.0 <= res.clip_person <= 1.0
+    assert 0.0 <= res.clip_cos <= 1.0
+
+
+def test_clip_decide_picks_clear_winner() -> None:
+    """top1 明显领先时给出具体类别，且二分概率与向量方向一致。"""
+    from photocurator.scoring.classifier import _clip_decide
+
+    keys = ["portrait", "landscape"]
+    class_features = np.array([[1.0, 0.0], [0.0, 1.0], [0.0, 1.0], [1.0, 0.0], [0.0, 1.0]],
+                              dtype=np.float32)
+    person = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    cos = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    feat = np.array([1.0, 0.0], dtype=np.float32)
+
+    res = _clip_decide(keys, class_features, person, cos, feat, feat)
+    assert res.primary == "portrait"
+    assert res.clip_person > 0.9
+    assert res.clip_cos > 0.9
+
+
+def test_onnx_backend_unavailable_without_model() -> None:
+    """模型文件不存在时优雅降级，不抛异常。"""
+    from photocurator.scoring.classifier import ClipOnnxClassifier
+
+    backend = ClipOnnxClassifier(model_name="__definitely_missing__.onnx")
+    assert backend.available is False
+    assert backend.error
+    res = backend.classify(make_portrait())
+    assert res.categories == []
+    assert res.backend == "unavailable"
+    assert backend.embed(make_portrait()) is None
+
+
+def test_onnx_backend_rejects_stale_text_bank(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """文本库与当前提示模板不一致时必须禁用，而不是静默用旧向量。"""
+    import numpy as np
+
+    from photocurator.scoring.classifier import ClipOnnxClassifier
+
+    keys = list(CLASS_PROMPTS.keys())
+    n = len(keys)
+    np.savez(
+        tmp_path / "clip_text_bank.npz",
+        class_features=np.zeros((2 * n + 1, 4), dtype=np.float32),
+        person_features=np.zeros((2, 4), dtype=np.float32),
+        cos_features=np.zeros((2, 4), dtype=np.float32),
+        class_keys=np.asarray(keys),
+        prompt_hash=np.asarray("stale-hash"),
+        model_name=np.asarray("ViT-B-32"),
+    )
+    (tmp_path / "clip_vitb32_visual_int8.onnx").write_bytes(b"not-a-real-model")
+    monkeypatch.setenv("PHOTOCURATOR_CLIP_DIR", str(tmp_path))
+
+    backend = ClipOnnxClassifier()
+    assert backend.available is False
+    assert "不一致" in (backend.error or "")
+
+
+def test_get_clip_honours_backend_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PHOTOCURATOR_CLIP_BACKEND=onnx 时强制走 ONNX 后端（不触发模型加载）。"""
+    from photocurator.scoring import classifier as clf
+
+    monkeypatch.setattr(clf, "_CLIP", None)
+    monkeypatch.setenv("PHOTOCURATOR_CLIP_BACKEND", "onnx")
+    assert isinstance(clf.get_clip(), clf.ClipOnnxClassifier)

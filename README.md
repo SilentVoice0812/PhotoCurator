@@ -224,8 +224,28 @@ cd web && npm install && npm run dev   # http://localhost:5273，/api 已代理�
   `0.6 × 本地 + 0.4 × 模型`，美学维度按 `0.5 × 本地 + 0.5 × 模型`。
 - 未设置权重（默认）：保持旧的「按维度分组取平均」行为。
 
-**题材分类**：CLIP ViT-B/32 zero-shot + 启发式几何证据混合（分类器 v12），产出多标签与置信度，
+**题材分类**：CLIP ViT-B/32 zero-shot + 启发式几何证据混合（分类器 v13），产出多标签与置信度，
 再按置信度混合出该照片的权重模板。人工改判优先级最高，AI 点评次之。
+
+CLIP 有两个后端，按可用性自动选择，**判定逻辑完全一致**（共用同一份后处理与融合函数）：
+
+| 后端 | 生效环境 | 依赖 | 体积增量 |
+|---|---|---|---|
+| PyTorch（`open_clip`） | 源码环境 | torch + open_clip，首次用下载 350 MB 权重 | — |
+| ONNX（`onnxruntime`） | **桌面安装包** | 只需 onnxruntime，无 torch / 分词器 / 联网 | 约 95 MB |
+
+桌面版之所以能塞进 CLIP：提示文本是固定的，导出时把三组提示向量（9 分类正/反向、
+有人/无人、cos/普通人像）一次性算好存成 48 KB 的 `clip_text_bank.npz`，
+运行时只跑 int8 量化后的视觉编码器（91 MB）。文本库与当前提示模板对不上（sha1 校验）
+会自动禁用并回退启发式，不会静默用旧向量。
+
+真实图库 1227 张实测（弱标签回归对比，详见下文「分类器标定与验证」）：
+
+| 分类路径 | 漫展 cos 召回 | 漫展误判为场景 | 日常误判 cos |
+|---|---|---|---|
+| 纯启发式（v12 及以前的桌面版） | 86.4% | 0.4% | 15.9% |
+| CLIP 融合 · PyTorch | 92.6% | 0.4% | 11.0% |
+| CLIP 融合 · ONNX int8（现在的桌面版） | 92.4% | 0.4% | 12.1% |
 
 ### 5. L3：归一化与融合（核心）
 
@@ -430,15 +450,22 @@ photo-curator/
 | P5 大模型层 | JSON 合法率 100%、断网不中断 | ✅ 真实照片 19/19 成功，JSON 全部合法 |
 | P6 GUI + 导出 | 原图不被修改、无覆盖丢失 | ✅ 实测 19 张原图完好 |
 | P7 打包交付 | 纯净机器双击运行 | ✅ PyInstaller onedir，exe 启动实测通过（API + 静态资源 200） |
-| P8 评分链路优化 | 大库评分可流畅交互 | ✅ 指标读取提速 4.2x、评分写回提速 7.7x；292 项测试通过 |
+| P8 评分链路优化 | 大库评分可流畅交互 | ✅ 指标读取提速 4.2x、评分写回提速 7.7x；309 项测试通过 |
+| P9 分类精度与桌面版对齐 | 桌面安装包含 CLIP，指标接近源码环境 | ✅ ONNX int8 后端：cos 召回 92.4% / 日常误判 12.1%（源码 92.6% / 11.0%，纯启发式 86.4% / 15.9%） |
 
 ### 桌面版打包（Windows / macOS）
 
 ```bash
-pip install pyinstaller pywebview
+pip install pyinstaller pywebview onnxruntime
+# CLIP 模型不进 git（*.onnx 已忽略），打包前先导出一次（约 30 秒，需 torch/open_clip/onnx）
+.venv/Scripts/python.exe tools/export_clip_onnx.py --out-dir photocurator/assets
 pyinstaller photocurator.spec --noconfirm --clean
 # 产物：dist/PhotoCurator/  （双击 PhotoCurator.exe 即可运行）
 ```
+
+`photocurator.spec` 会自动带上 `clip_vitb32_visual_int8.onnx`（91 MB）与
+`clip_text_bank.npz`（48 KB），并剔除 335 MB 的 fp32 基准模型。
+模型缺失或构建环境没装 onnxruntime 时不会报错，打包版自动退回纯启发式分类。
 
 如果目标目录正被旧版程序占用，**不要强杀进程**，改用独立输出目录即可：
 
@@ -498,6 +525,38 @@ python tools/analyze_features.py eval_results/v9_final.jsonl
 python tools/eval_rules.py eval_results/v9_final.jsonl
 ```
 
+### 分类器标定与验证（v12 / v13）
+
+阈值不再靠「跑一次、抄个数」，而是用可复现脚本在真实图库上端到端标定：
+
+```bash
+# 1) 缓存逐张特征（YuNet + 人体分割，慢）与 CLIP 概率（慢），各跑一次
+.venv/Scripts/python.exe tools/eval_weak_labels.py collect --out eval_results/weak_v12.jsonl
+.venv/Scripts/python.exe tools/eval_clip_binary.py --out eval_results/clip_v12.jsonl
+# 2) 用线上同一份融合函数重放，扫 cos 二分阈值（秒级，不重跑模型）
+.venv/Scripts/python.exe tools/calibrate_cos_threshold.py \
+    --features eval_results/weak_v12.jsonl --clip eval_results/clip_v12.jsonl
+# 3) 桌面版后端：导出 ONNX + 文本库，再验证与 PyTorch 的一致性
+.venv/Scripts/python.exe tools/export_clip_onnx.py --out-dir photocurator/assets
+.venv/Scripts/python.exe tools/verify_clip_onnx.py --limit 60
+# 4) 用 ONNX 后端重采 CLIP 概率，确认打包版端到端指标
+.venv/Scripts/python.exe tools/eval_clip_binary.py --backend onnx \
+    --model clip_vitb32_visual_int8.onnx --out eval_results/clip_onnx_int8.jsonl
+```
+
+标定结论（1227 张真实照片，弱标签 cos=1045 / 日常=182）：
+
+- `clip_cos` 单特征 AUC **0.897**（9 分类置信度只有 0.663），所以 cos 扶回必须用独立二分。
+- 阈值 `CLIP_COS_BINARY_THRESHOLD=0.80`（配「有人脸 + contrast≤0.55」双门控）：
+  端到端 cos 召回 92.6%、日常误判 11.0%，扶回 67 张漫展 cos、误扶 1 张日常。
+  放宽到 0.60 只多扶 4 张（+0.4% 召回）却多带 1 张日常误判，且贴近日常样本 p90（0.866），故保留 0.80。
+- **不能反向使用**：把启发式强证据（≥9 分）的 cos 用 CLIP 9 分类打回人像，实测挽回 0 张漫展 cos，
+  反而把 10 张日常误判放回来（误判率 11.0%→15.9%）。现有「CLIP 高置信直接采信」是有益的。
+- 剩余误差基本是弱标签噪声：漫展目录里本身有普通观众/工作人员（CLIP 判人像不算错），
+  `test/test2/test3` 等日常目录里有 19 张启发式与 CLIP 都给满置信 cos 的照片（大概率是真戏服）。
+- ONNX int8 与 PyTorch 的向量余弦相似度均值 0.990、top1 一致 38/40、端到端类别一致 39/40；
+  fp32 ONNX 完全一致（差 0）。int8 端到端 92.4% / 12.1%，比纯启发式仍好一大截。
+
 ## 已知限制
 
 1. **分类准确率受素材影响大，判据需按场景标定**。分类器 v9 在 **1690 张真实标注样本**
@@ -509,6 +568,10 @@ python tools/eval_rules.py eval_results/v9_final.jsonl
    混合，此前误当全 Cos）继续加暗光判据：启发式 Cos 段召回 61.5%→68.8%、零回退；
    源码版叠加 CLIP 满置信放行后更高。黑发+暗光+无头饰的 Cos 与人像在像素特征上
    本质不可分，残余误判建议用人工改判或 AI 点评分类覆写。
+   v12 引入人体分割（背身/蒙面 cos）与 CLIP 独立二分，v13 让**桌面安装包也用上 CLIP**（ONNX）。
+   当前 1227 张真实图库上的 cos 召回 92.6%（PyTorch）/ 92.4%（ONNX int8）、日常误判 cos
+   11.0% / 12.1%，漫展误判为场景仅 0.4%；继续调阈值最多再换 0.4% 召回，
+   剩下的分歧基本是弱标签噪声（漫展里的普通观众、日常目录里的真戏服）。
    跨场景混淆可用人工改判覆写（优先级最高，不会被 AI 覆盖）。
 2. **默认使用绝对分，分数不随批次变化**。每个指标按自身量纲归一到 0~1 后直接作为质量分，
    同一张照片在任何批次、隔天重评都得到相同分数。顶部「评分模式」按钮可切到「批次相对分」，

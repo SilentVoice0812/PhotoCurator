@@ -44,7 +44,11 @@ from . import person as _person
 
 log = logging.getLogger(__name__)
 
-CLASSIFIER_VERSION = "CLIP-v12"
+#: 分类缓存键：版本变了就整体重算（人工改判存在 overrides 表，优先级更高，不受影响）。
+#: v13 = 桌面安装包接入 CLIP ONNX 后端。判定逻辑与 v12 完全一致，但桌面版此前
+#: 只有纯启发式（cos 召回 86.4% / 日常误判 15.9%），升到 v13 后重算才能吃到
+#: CLIP 融合的收益（92.4% / 12.1%）。源码环境结果不变，重算只是多花一次扫描。
+CLASSIFIER_VERSION = "CLIP-v13"
 
 #: 分类器判定置信度低于此值时，标记为「待确认」，不强行归类
 LOW_CONFIDENCE = 0.35
@@ -115,9 +119,12 @@ PERSON_SUBJECT_RATIO = 0.15
 HEAD_VIVID_COS = 0.25
 
 #: CLIP 独立二分（cos vs 普通人像）判定为 cos 的概率阈值。
-#: 标定（真实图库 1227 张）：clip_cos 的 AUC 0.907。配合「有人脸 +
-#: contrast<=0.55」双门控后，0.80 可扶回 57 张漫展 cos 且日常零误判；
-#: 0.70 会多扶 4 张但带进 1 张日常误判，故取 0.80。
+#: 标定（真实图库 1227 张，可复现：``tools/calibrate_cos_threshold.py``）：
+#: clip_cos 单特征 AUC 0.897。配合「有人脸 + contrast<=0.55」双门控后，
+#: 0.80 的**端到端**表现为：漫展 cos 召回 92.6%、日常误判 cos 11.0%，
+#: 其中扶回 67 张漫展 cos、误扶 1 张日常。
+#: 放宽到 0.60 只多扶 4 张（召回 93.0%）却多带 1 张日常误判，收益不足 0.5%，
+#: 且会贴近日常样本的 p90（0.866），故保留 0.80。
 CLIP_COS_BINARY_THRESHOLD = 0.80
 
 
@@ -1064,10 +1071,16 @@ class ClipClassifier:
         self._model = None
         self._preprocess = None
         self._text_features = None
+        self._text_features_np = None
+        self._person_features_np = None
+        self._cos_features_np = None
         self._tokenizer = None
         self._error: str | None = None
         self._probed = False
         self._lock = threading.Lock()
+
+    #: 后端名（写进 ClassificationResult.backend / classifier_status）
+    backend = "clip"
 
     def _encode_prompts(self, model, tokenize, groups: list[tuple[str, ...]]):
         """把「每组若干条提示」编码成「每组一个集成向量」。
@@ -1117,27 +1130,16 @@ class ClipClassifier:
                 )
             model.eval()
 
-            # 三组互相独立的文本库，各自做 prompt ensembling：
-            #   1) 9 分类：正向 n 条 + 反向 n 条 + 通用兜底 1 条
-            #   2) 人物门控：有人 / 无人
-            #   3) cos 二分：cos / 普通人像
-            # 分开建库是为了避免不同标签组在同一个 softmax 里互相干扰。
-            self._class_keys = list(CLASS_PROMPTS.keys())
-            n = len(self._class_keys)
-            scene_groups: list[tuple[str, ...]] = []
-            for key in self._class_keys:
-                scene_groups.append(tuple(CLASS_PROMPTS[key]))
-            for key in self._class_keys:
-                scene_groups.append(tuple(CLASS_NEGATIVE_PROMPTS.get(key, ())) or ("",))
-            scene_groups.append((CLASS_FALLBACK_PROMPT,))
+            # 三组互相独立的文本库（与 ONNX 导出脚本共用同一份分组，避免漂移）
+            self._class_keys, scene_groups, person_groups, cos_groups = clip_prompt_groups()
 
             self._text_features = self._encode_prompts(model, tokenize, scene_groups)
-            self._person_features = self._encode_prompts(
-                model, tokenize, [PERSON_PROMPTS, NO_PERSON_PROMPTS]
-            )
-            self._cos_features = self._encode_prompts(
-                model, tokenize, [COS_BINARY_PROMPTS, PORTRAIT_BINARY_PROMPTS]
-            )
+            self._person_features = self._encode_prompts(model, tokenize, person_groups)
+            self._cos_features = self._encode_prompts(model, tokenize, cos_groups)
+            # 后处理统一走 numpy（与 ONNX 后端共用 _clip_decide，避免两套判据漂移）
+            self._text_features_np = self._text_features.cpu().numpy().astype(np.float32)
+            self._person_features_np = self._person_features.cpu().numpy().astype(np.float32)
+            self._cos_features_np = self._cos_features.cpu().numpy().astype(np.float32)
 
             self._model = model
             self._preprocess = preprocess
@@ -1179,82 +1181,31 @@ class ClipClassifier:
         try:
             import torch
 
-            n = len(self._class_keys)
             with torch.no_grad():
                 tensor = self._preprocess(img).unsqueeze(0)
-                feat = self._model.encode_image(tensor)
-                feat = feat / feat.norm(dim=-1, keepdim=True)
-                # 与所有提示的余弦相似度（未做 softmax，保留原始尺度）
-                sims = (feat @ self._text_features.T).squeeze(0)
-                # 两个独立二分：有人/无人、cos/普通人像。
-                # 与 9 分类分开算，避免「背景像展厅」这类无关标签抢走概率。
-                person_p = self._binary_prob(feat, self._person_features)
+                feat = self._encode_image_torch(tensor)
                 cos_feat = feat
                 if crop is not None:
                     # 人物区域裁剪后复判：把背景（展厅货架、观众）裁掉，
                     # 只看服装与发型，这是 cos/portrait 二分最有效的输入。
                     ct = self._preprocess(crop).unsqueeze(0)
-                    cf = self._model.encode_image(ct)
-                    cos_feat = cf / cf.norm(dim=-1, keepdim=True)
-                cos_p = self._binary_prob(cos_feat, self._cos_features)
+                    cos_feat = self._encode_image_torch(ct)
 
-            pos = sims[:n]                      # 各具体类别正向提示
-            neg = sims[n:2 * n]                  # 各具体类别反向提示
-
-            # 类别得分 = 正向相似度 - 0.5 × 反向相似度（抑制误分类）
-            scores = (pos - 0.5 * neg).tolist()
-
-            # **只用具体类别做 softmax**。CLIP 的绝对余弦相似度受提示写法
-            # 影响很大：无论写多具体的描述，「a random photo of an unrelated
-            # everyday subject」这类通用描述的相似度总是更高
-            # （实测 0.18~0.23，而具体类别只有 0.08~0.18）。
-            # 所以「与通用提示比大小」不是可靠的判据，
-            # **类别之间的相对排序**才是 —— 这也是 zero-shot 的标准做法。
-            arr = np.asarray(scores, dtype=np.float64)
-            exp = np.exp((arr - arr.max()) * 25.0)   # 温度 25 放大差异
-            probs = exp / exp.sum()
-
-            order = sorted(range(n), key=lambda i: probs[i], reverse=True)
-            best_i = order[0]
-            best_p = float(probs[best_i])
-            second_p = float(probs[order[1]]) if n > 1 else 0.0
-
-            # 置信度：top1/top2 的相对优势。
-            # **不因 top1 绝对概率低而降级** —— 实测正确类别的 top1 概率
-            # 常在 0.12~0.49 之间（题材越接近越难分），但排名仍然正确；
-            # 真正该降级的是「top1 与 top2 势均力敌」的情况。
-            advantage = best_p / max(second_p, 1e-9)
-            certainty = float(np.clip((advantage - 1.0) / 1.2, 0.0, 1.0))
-            confidence = float(np.clip(0.30 + 0.70 * certainty, 0.0, 1.0))
-
-            # top1 与 top2 几乎并列 → 无法确定类别，落 general（绝不强行归类）
-            if advantage < 1.05 or confidence < 0.30:
-                return ClassificationResult(
-                    categories=[("general", 0.35), (self._class_keys[best_i], 0.3)],
-                    backend="clip", clip_person=person_p, clip_cos=cos_p,
-                )
-
-            top = [
-                (self._class_keys[best_i], confidence),
-                (self._class_keys[order[1]], float(np.clip(1.0 - confidence, 0.05, 0.6)))
-                if n > 1 else ("general", 0.3),
-            ]
-            return ClassificationResult(
-                categories=top, backend="clip",
-                clip_person=person_p, clip_cos=cos_p,
+            return _clip_decide(
+                self._class_keys, self._text_features_np,
+                self._person_features_np, self._cos_features_np,
+                feat, cos_feat, backend="clip",
             )
         except Exception as exc:
             return ClassificationResult(
                 categories=[], backend="error", error=f"{type(exc).__name__}: {exc}"[:300]
             )
 
-    @staticmethod
-    def _binary_prob(feat, bank, temperature: float = 25.0) -> float:
-        """两组提示做 softmax，返回第一组的概率。"""
-        sims = (feat @ bank.T).squeeze(0)
-        arr = np.asarray(sims.tolist(), dtype=np.float64)
-        exp = np.exp((arr - arr.max()) * temperature)
-        return float(exp[0] / exp.sum())
+    def _encode_image_torch(self, tensor) -> "np.ndarray":
+        """L2 归一化后的图像向量（numpy，float32）。"""
+        feat = self._model.encode_image(tensor)
+        feat = feat / feat.norm(dim=-1, keepdim=True)
+        return feat.squeeze(0).cpu().numpy().astype(np.float32)
 
     def embed(self, img: Image.Image) -> list[float] | None:
         """取 CLIP 图像向量（用于语义相似度聚类）。"""
@@ -1265,20 +1216,321 @@ class ClipClassifier:
 
             with torch.no_grad():
                 tensor = self._preprocess(img).unsqueeze(0)
-                feat = self._model.encode_image(tensor)
-                feat = feat / feat.norm(dim=-1, keepdim=True)
-            return [float(x) for x in feat.squeeze(0).tolist()]
+                feat = self._encode_image_torch(tensor)
+            return [float(x) for x in feat.tolist()]
         except Exception:
             return None
 
 
-_CLIP: ClipClassifier | None = None
+# ---------------------------------------------------------------------------
+# CLIP 后处理（两个后端共用）
+# ---------------------------------------------------------------------------
+
+def clip_prompt_groups() -> tuple[list[str], list[tuple[str, ...]],
+                                  list[tuple[str, ...]], list[tuple[str, ...]]]:
+    """三组互相独立的文本库，顺序必须与导出的文本库 npz 一致。
+
+    1) 9 分类：正向 n 组 + 反向 n 组 + 通用兜底 1 组
+    2) 人物门控：有人 / 无人
+    3) cos 二分：cos / 普通人像
+    """
+    keys = list(CLASS_PROMPTS.keys())
+    scene: list[tuple[str, ...]] = [tuple(CLASS_PROMPTS[k]) for k in keys]
+    for k in keys:
+        scene.append(tuple(CLASS_NEGATIVE_PROMPTS.get(k, ())) or ("",))
+    scene.append((CLASS_FALLBACK_PROMPT,))
+    return keys, scene, [PERSON_PROMPTS, NO_PERSON_PROMPTS], \
+        [COS_BINARY_PROMPTS, PORTRAIT_BINARY_PROMPTS]
 
 
-def get_clip() -> ClipClassifier:
+def clip_prompt_hash() -> str:
+    """提示内容的 sha1。文本库 npz 与当前模板对不上时，ONNX 后端据此自动禁用。"""
+    import hashlib
+    import json
+
+    keys, scene, person, cos = clip_prompt_groups()
+    payload = json.dumps(
+        {"keys": keys, "scene": scene, "person": person, "cos": cos},
+        ensure_ascii=False, sort_keys=True,
+    )
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
+
+
+def _binary_prob_np(feat: "np.ndarray", bank: "np.ndarray", temperature: float = 25.0) -> float:
+    """两组提示做 softmax，返回第一组的概率。"""
+    sims = np.asarray(feat @ bank.T, dtype=np.float64)
+    exp = np.exp((sims - sims.max()) * temperature)
+    return float(exp[0] / exp.sum())
+
+
+def _clip_decide(
+    class_keys: list[str],
+    class_features: "np.ndarray",
+    person_features: "np.ndarray",
+    cos_features: "np.ndarray",
+    feat: "np.ndarray",
+    cos_feat: "np.ndarray",
+    backend: str = "clip",
+) -> ClassificationResult:
+    """CLIP 输出的统一后处理（两阶段：具体类别竞争 → 通用兜底）。
+
+    **为什么通用类别不参与竞争**：如果把 "a general photograph" 和具体类别
+    一起做 softmax，它会匹配一切并抢走所有模糊样本（实测准确率从 38% 掉到
+    10/16 里的 6/16）。所以这里先在**具体类别之间**竞争；只有当 top1 与 top2
+    几乎并列、无法确定类别时才落到 general（绝不强行归类）。
+
+    PyTorch 后端与 ONNX 后端都走这里 —— 判据只有一份，改阈值/温度不会漏改。
+    """
+    n = len(class_keys)
+    sims = np.asarray(feat @ class_features.T, dtype=np.float64)
+    pos = sims[:n]                      # 各具体类别正向提示
+    neg = sims[n:2 * n]                 # 各具体类别反向提示
+
+    # 类别得分 = 正向相似度 - 0.5 × 反向相似度（抑制误分类）
+    scores = pos - 0.5 * neg
+
+    # **只用具体类别做 softmax**。CLIP 的绝对余弦相似度受提示写法影响很大：
+    # 无论写多具体的描述，「a random photo of an unrelated everyday subject」
+    # 这类通用描述的相似度总是更高（实测 0.18~0.23，具体类别只有 0.08~0.18）。
+    # 所以「与通用提示比大小」不是可靠判据，**类别之间的相对排序**才是。
+    exp = np.exp((scores - scores.max()) * 25.0)   # 温度 25 放大差异
+    probs = exp / exp.sum()
+
+    order = sorted(range(n), key=lambda i: probs[i], reverse=True)
+    best_i = order[0]
+    best_p = float(probs[best_i])
+    second_p = float(probs[order[1]]) if n > 1 else 0.0
+
+    # 置信度：top1/top2 的相对优势。
+    # **不因 top1 绝对概率低而降级** —— 实测正确类别的 top1 概率常在 0.12~0.49
+    # 之间（题材越接近越难分），但排名仍然正确；真正该降级的是「势均力敌」。
+    advantage = best_p / max(second_p, 1e-9)
+    certainty = float(np.clip((advantage - 1.0) / 1.2, 0.0, 1.0))
+    confidence = float(np.clip(0.30 + 0.70 * certainty, 0.0, 1.0))
+
+    # 两个独立二分：有人/无人、cos/普通人像。与 9 分类分开算，避免「背景像展厅」
+    # 这类无关标签抢走概率。
+    person_p = _binary_prob_np(feat, person_features)
+    cos_p = _binary_prob_np(cos_feat, cos_features)
+
+    if advantage < 1.05 or confidence < 0.30:
+        return ClassificationResult(
+            categories=[("general", 0.35), (class_keys[best_i], 0.3)],
+            backend=backend, clip_person=person_p, clip_cos=cos_p,
+        )
+
+    top = [
+        (class_keys[best_i], confidence),
+        (class_keys[order[1]], float(np.clip(1.0 - confidence, 0.05, 0.6)))
+        if n > 1 else ("general", 0.3),
+    ]
+    return ClassificationResult(
+        categories=top, backend=backend, clip_person=person_p, clip_cos=cos_p,
+    )
+
+
+# ---------------------------------------------------------------------------
+# CLIP ONNX 后端（桌面安装包用：无 torch、无联网、无分词器）
+# ---------------------------------------------------------------------------
+
+#: CLIP 预处理常量（与 open_clip 的 openai 权重一致）
+_CLIP_MEAN = (0.48145466, 0.4578275, 0.40821073)
+_CLIP_STD = (0.26862954, 0.26130258, 0.27577711)
+_CLIP_SIZE = 224
+
+#: 文本库文件名（由 tools/export_clip_onnx.py 生成）
+CLIP_TEXT_BANK = "clip_text_bank.npz"
+#: 视觉编码器候选文件名，按优先级（int8 体积小、精度几乎无损）
+CLIP_ONNX_MODELS = ("clip_vitb32_visual_int8.onnx", "clip_vitb32_visual.onnx")
+
+
+def clip_asset_dirs() -> list[Path]:
+    """查找模型/文本库的目录，优先级从高到低。"""
+    dirs: list[Path] = []
+    env = os.environ.get("PHOTOCURATOR_CLIP_DIR")
+    if env:
+        dirs.append(Path(env))
+    dirs.append(Path.home() / ".photocurator" / "models")
+    dirs.append(Path(__file__).resolve().parent.parent / "assets")
+    return dirs
+
+
+def _clip_preprocess(img: Image.Image) -> "np.ndarray":
+    """复刻 open_clip 的 val 预处理：短边缩放 224（bicubic）→ 中心裁剪 → 归一化。
+
+    必须与 torchvision 的 Resize/CenterCrop 取整方式一致，否则向量会有细微偏差
+    （导出时用真实 torch 预处理做过数值对齐，见 tools/verify_clip_onnx.py）。
+    """
+    img = img.convert("RGB")
+    w, h = img.size
+    if w <= h:
+        ow, oh = _CLIP_SIZE, int(_CLIP_SIZE * h / w)
+    else:
+        oh, ow = _CLIP_SIZE, int(_CLIP_SIZE * w / h)
+    if (ow, oh) != (w, h):
+        img = img.resize((ow, oh), Image.BICUBIC)
+    left = int(round((ow - _CLIP_SIZE) / 2.0))
+    top = int(round((oh - _CLIP_SIZE) / 2.0))
+    img = img.crop((left, top, left + _CLIP_SIZE, top + _CLIP_SIZE))
+    arr = np.asarray(img, dtype=np.float32) / 255.0
+    arr = (arr - np.asarray(_CLIP_MEAN, dtype=np.float32)) / np.asarray(_CLIP_STD, dtype=np.float32)
+    return np.ascontiguousarray(arr.transpose(2, 0, 1))[None, ...]
+
+
+class ClipOnnxClassifier:
+    """CLIP zero-shot 分类器（ONNX Runtime 后端）。
+
+    桌面安装包不含 torch，所以把 CLIP 拆成「预计算文本库 + ONNX 视觉编码器」：
+    提示是固定的，文本向量导出时算好（几 KB），运行时只跑图像编码器。
+    无 torch、无联网、无分词器，体积增量约 90 MB（int8）。
+
+    模型缺失、onnxruntime 缺失、或文本库与当前提示模板不一致时 ``available``
+    为 False，上层自动回退到启发式分类器（与 PyTorch 后端不可用时行为一致）。
+    """
+
+    backend = "clip-onnx"
+
+    def __init__(self, model_name: str | None = None) -> None:
+        #: 指定视觉编码器文件名（默认按 CLIP_ONNX_MODELS 优先级找）
+        self._candidates = (model_name,) if model_name else CLIP_ONNX_MODELS
+        self._session = None
+        self._input_name = ""
+        self._class_keys: list[str] = []
+        self._text_features = None
+        self._person_features = None
+        self._cos_features = None
+        self._model_path: Path | None = None
+        self._error: str | None = None
+        self._probed = False
+        self._lock = threading.Lock()
+
+    def _probe(self) -> None:
+        self._probed = True
+        try:
+            import onnxruntime as ort
+
+            bank_path = next((d / CLIP_TEXT_BANK for d in clip_asset_dirs()
+                              if (d / CLIP_TEXT_BANK).exists()), None)
+            model_path = next((d / name for d in clip_asset_dirs()
+                               for name in self._candidates if (d / name).exists()), None)
+            if bank_path is None or model_path is None:
+                self._error = (
+                    f"未找到 CLIP ONNX 资源（需要 {CLIP_TEXT_BANK} 与 "
+                    f"{'/'.join(CLIP_ONNX_MODELS)} 之一）"
+                )
+                return
+
+            with np.load(bank_path, allow_pickle=False) as bank:
+                stored_hash = str(bank["prompt_hash"])
+                if stored_hash != clip_prompt_hash():
+                    self._error = (
+                        "文本库与当前提示模板不一致，请重跑 "
+                        "tools/export_clip_onnx.py 重新导出"
+                    )
+                    return
+                self._class_keys = [str(k) for k in bank["class_keys"].tolist()]
+                self._text_features = np.asarray(bank["class_features"], dtype=np.float32)
+                self._person_features = np.asarray(bank["person_features"], dtype=np.float32)
+                self._cos_features = np.asarray(bank["cos_features"], dtype=np.float32)
+
+            if list(self._class_keys) != list(CLASS_PROMPTS.keys()):
+                self._error = "文本库类别顺序与当前模板不一致，请重新导出"
+                return
+
+            opts = ort.SessionOptions()
+            # 分类是单张串行的，线程开满会把机器拖死（torch 后端踩过这个坑）
+            opts.intra_op_num_threads = max(1, min(4, (os.cpu_count() or 2) // 2))
+            opts.inter_op_num_threads = 1
+            opts.log_severity_level = 3
+            self._session = ort.InferenceSession(
+                str(model_path), sess_options=opts, providers=["CPUExecutionProvider"]
+            )
+            self._input_name = self._session.get_inputs()[0].name
+            self._model_path = model_path
+            self._error = None
+        except ImportError:
+            self._error = "未安装 onnxruntime"
+        except Exception as exc:
+            self._error = f"{type(exc).__name__}: {exc}"[:300]
+
+    @property
+    def available(self) -> bool:
+        if not self._probed:
+            with self._lock:
+                if not self._probed:
+                    self._probe()
+        return self._session is not None
+
+    @property
+    def error(self) -> str | None:
+        if not self._probed:
+            with self._lock:
+                if not self._probed:
+                    self._probe()
+        return self._error
+
+    @property
+    def model_path(self) -> Path | None:
+        return self._model_path
+
+    def _encode(self, img: Image.Image) -> "np.ndarray":
+        """L2 归一化后的图像向量（numpy，float32）。"""
+        out = self._session.run(None, {self._input_name: _clip_preprocess(img)})[0]
+        vec = np.asarray(out, dtype=np.float32).reshape(-1)
+        return vec / max(float(np.linalg.norm(vec)), 1e-12)
+
+    def classify(self, img: Image.Image, crop: Image.Image | None = None) -> ClassificationResult:
+        if not self.available:
+            return ClassificationResult(categories=[], backend="unavailable", error=self.error)
+        try:
+            feat = self._encode(img)
+            cos_feat = self._encode(crop) if crop is not None else feat
+            return _clip_decide(
+                self._class_keys, self._text_features,
+                self._person_features, self._cos_features,
+                feat, cos_feat, backend=self.backend,
+            )
+        except Exception as exc:
+            return ClassificationResult(
+                categories=[], backend="error", error=f"{type(exc).__name__}: {exc}"[:300]
+            )
+
+    def embed(self, img: Image.Image) -> list[float] | None:
+        if not self.available:
+            return None
+        try:
+            return [float(x) for x in self._encode(img).tolist()]
+        except Exception:
+            return None
+
+
+_CLIP: "ClipClassifier | ClipOnnxClassifier | None" = None
+
+
+def get_clip() -> "ClipClassifier | ClipOnnxClassifier":
+    """取 CLIP 后端：优先 PyTorch（源码环境），否则 ONNX（桌面安装包）。
+
+    环境变量 ``PHOTOCURATOR_CLIP_BACKEND`` 可强制 ``torch`` / ``onnx`` / ``off``，
+    便于排查与离线标定。
+    """
     global _CLIP
-    if _CLIP is None:
+    if _CLIP is not None:
+        return _CLIP
+
+    prefer = os.environ.get("PHOTOCURATOR_CLIP_BACKEND", "").strip().lower()
+    if prefer == "onnx":
+        _CLIP = ClipOnnxClassifier()
+    elif prefer == "torch":
         _CLIP = ClipClassifier()
+    elif prefer == "off":
+        _CLIP = ClipClassifier()  # 探测必然失败 → 纯启发式
+    else:
+        torch_backend = ClipClassifier()
+        if torch_backend.available:
+            _CLIP = torch_backend
+        else:
+            onnx_backend = ClipOnnxClassifier()
+            _CLIP = onnx_backend if onnx_backend.available else torch_backend
     return _CLIP
 
 
@@ -1323,20 +1575,40 @@ def classify_image(img: Image.Image, prefer_clip: bool = True) -> Classification
     if not clip_res.categories:
         return heuristic
 
+    return fuse_results(heuristic, clip_res)
+
+
+def fuse_results(
+    heuristic: ClassificationResult,
+    clip_res: ClassificationResult,
+    cos_threshold: float = CLIP_COS_BINARY_THRESHOLD,
+) -> ClassificationResult:
+    """混合判定：启发式几何证据 + CLIP 语义。
+
+    抽成独立函数是为了**离线标定**：:mod:`tools.calibrate_cos_threshold` 用缓存的
+    启发式结果 + 缓存的 CLIP 概率直接重放本函数，扫不同 ``cos_threshold`` 即可
+    拿到真实图库上的召回/误判曲线，不必重跑任何模型。判据只在这里改一份，
+    标定脚本自动跟着变，不会出现「注释里的阈值和代码不一致」。
+
+    ``cos_threshold`` 仅影响 v12 的 CLIP 独立二分扶回规则。
+    """
     clip_cat, clip_conf = clip_res.categories[0]
     heur_cat, heur_conf = heuristic.categories[0]
+    # CLIP 的两个独立二分概率在所有分支都带出去：界面/日志能看到「为什么判 cos」，
+    # 排查误判时不必重跑模型。
+    clip_kw = {"clip_person": clip_res.clip_person, "clip_cos": clip_res.clip_cos}
 
     # 硬证据优先：YuNet 没检出人脸，就不允许 CLIP 把花瓣/晚霞判成人像或 Cos。
     if not heuristic.face_support and clip_cat in ("portrait", "cos") and heur_cat != clip_cat:
         return ClassificationResult(
             categories=[(heur_cat, max(heur_conf, 0.55))] + heuristic.categories[1:],
-            backend="clip+heuristic", face_count=0,
+            backend="clip+heuristic", face_count=0, **clip_kw,
         )
     # 花草证据明确时，优先于 CLIP 的相近题材（macro/landscape/architecture）。
     if heur_cat == "flower" and clip_cat in ("macro", "landscape", "architecture", "portrait", "cos"):
         return ClassificationResult(
             categories=[(heur_cat, max(heur_conf, 0.60))] + heuristic.categories[1:],
-            backend="clip+heuristic", face_count=heuristic.face_count,
+            backend="clip+heuristic", face_count=heuristic.face_count, **clip_kw,
         )
 
     # 真实人脸硬门控：YuNet 检出人脸时，绝不允许 CLIP 把照片判成建筑/微距/夜景。
@@ -1349,20 +1621,22 @@ def classify_image(img: Image.Image, prefer_clip: bool = True) -> Classification
             fallback = "portrait"
         return ClassificationResult(
             categories=[(fallback, max(heur_conf, 0.55))] + clip_res.categories[1:],
-            backend="clip+heuristic", face_count=heuristic.face_count,
+            backend="clip+heuristic", face_count=heuristic.face_count, **clip_kw,
         )
 
     # v12: CLIP **独立二分**扶回 cos。9 分类 softmax 里 cos 常被 portrait 抢走
     # （实测漫展有 142 张 cos 被启发式/9 分类判成人像），但把「cos vs 普通人像」
     # 单独拿出来做二分、并改用**人物区域裁剪图**作输入后，区分度大幅提高：
-    # 真实图库 1227 张实测 clip_cos 的 AUC 达 0.907（9 分类置信度仅 0.663）。
-    # 阈值由离线标定确定：clip_cos>=0.80 且「有人脸 + 中低反差」时，
-    # 扶回 57 张漫展 cos 而日常摄影零误判（纯度 100%）；
-    # 放宽到 0.70 会多扶 4 张但带进 1 张日常误判。
-    if (heur_cat != "cos" and clip_res.clip_cos >= CLIP_COS_BINARY_THRESHOLD
+    # 真实图库 1227 张实测 clip_cos 的 AUC 0.897（9 分类置信度仅 0.663）。
+    # 阈值与门控由 tools/calibrate_cos_threshold.py 端到端标定（见常量注释）：
+    # clip_cos>=0.80 且「有人脸 + 中低反差」时扶回 67 张漫展 cos、误扶 1 张日常。
+    # 注意：这条规则**不能**反过来用（clip_cos 低就把启发式的 cos 打回人像）——
+    # 实测启发式强证据（>=9 分）被 CLIP 9 分类推翻的 10 张全是日常误判，
+    # 保护启发式只会把误判率从 11.0% 抬回 15.9%。
+    if (heur_cat != "cos" and clip_res.clip_cos >= cos_threshold
             and heuristic.face_count > 0 and heuristic.contrast <= 0.55):
         return ClassificationResult(
-            categories=[("cos", max(clip_res.clip_cos, CLIP_COS_BINARY_THRESHOLD))]
+            categories=[("cos", max(clip_res.clip_cos, cos_threshold))]
             + heuristic.categories[1:3],
             backend="clip+heuristic", face_count=heuristic.face_count,
             cos_evidence=heuristic.cos_evidence, contrast=heuristic.contrast,
@@ -1381,7 +1655,7 @@ def classify_image(img: Image.Image, prefer_clip: bool = True) -> Classification
         return ClassificationResult(
             categories=[("cos", clip_conf)] + heuristic.categories[1:3],
             backend="clip+heuristic", face_count=heuristic.face_count,
-            cos_evidence=heuristic.cos_evidence,
+            cos_evidence=heuristic.cos_evidence, **clip_kw,
         )
 
     # Cos 硬门控：CLIP 的 "costume" 语义过宽，常把晚礼服/红裙写真判成 Cos。
@@ -1392,21 +1666,21 @@ def classify_image(img: Image.Image, prefer_clip: bool = True) -> Classification
         return ClassificationResult(
             categories=[(heur_cat, max(heur_conf, 0.55))] + heuristic.categories[1:],
             backend="clip+heuristic", face_count=heuristic.face_count,
-            cos_evidence=heuristic.cos_evidence,
+            cos_evidence=heuristic.cos_evidence, **clip_kw,
         )
 
     # CLIP 很有把握 → 直接采信
     if clip_conf >= 0.50:
         return ClassificationResult(
             categories=clip_res.categories, backend="clip+heuristic",
-            face_count=heuristic.face_count,
+            face_count=heuristic.face_count, **clip_kw,
         )
 
     # 两者一致 → 互相印证，置信度取较高者
     if clip_cat == heur_cat:
         return ClassificationResult(
             categories=[(clip_cat, max(clip_conf, heur_conf))] + heuristic.categories[1:],
-            backend="clip+heuristic",
+            backend="clip+heuristic", **clip_kw,
         )
 
     # 冲突 → 采信启发式（几何证据更硬），并保留 CLIP 的判断供界面参考
@@ -1415,7 +1689,7 @@ def classify_image(img: Image.Image, prefer_clip: bool = True) -> Classification
         if cat != heur_cat:
             merged.append((cat, float(conf)))
             break
-    return ClassificationResult(categories=merged[:3], backend="clip+heuristic")
+    return ClassificationResult(categories=merged[:3], backend="clip+heuristic", **clip_kw)
 
 
 def classifier_status() -> dict[str, object]:
@@ -1423,6 +1697,7 @@ def classifier_status() -> dict[str, object]:
     return {
         "clip_available": clip.available,
         "clip_error": clip.error,
+        "clip_backend": getattr(clip, "backend", "clip"),
         "fallback": "heuristic",
         "version": CLASSIFIER_VERSION,
         "categories": list(CLASS_PROMPTS.keys()),

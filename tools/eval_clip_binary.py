@@ -62,8 +62,14 @@ def load_rows() -> list[dict]:
     return out
 
 
-def collect(out_path: str, limit: int = 0) -> None:
-    clip = get_clip()
+def collect(out_path: str, limit: int = 0, backend: str = "torch",
+            model_name: str | None = None) -> None:
+    if backend == "onnx":
+        from photocurator.scoring.classifier import ClipOnnxClassifier
+
+        clip = ClipOnnxClassifier(model_name=model_name)
+    else:
+        clip = get_clip()
     if not clip.available:
         raise SystemExit(f"CLIP 不可用：{clip.error}")
     rows = load_rows()
@@ -106,7 +112,12 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--limit", type=int, default=0)
-    collect(ap.parse_args().out, ap.parse_args().limit)
+    ap.add_argument("--backend", choices=("torch", "onnx"), default="torch",
+                    help="onnx = 桌面安装包用的后端，用于验证打包版精度")
+    ap.add_argument("--model", default=None,
+                    help="ONNX 视觉编码器文件名（默认按 int8 → fp32 优先级）")
+    args = ap.parse_args()
+    collect(args.out, args.limit, args.backend, args.model)
 
 
 if __name__ == "__main__":
