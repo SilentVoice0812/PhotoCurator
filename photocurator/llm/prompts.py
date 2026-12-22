@@ -14,7 +14,10 @@ from typing import Any
 
 #: Prompt 版本号（参与缓存 key，改 Prompt 必须递增）
 #: v5：新增按题材差异化的评审侧重（CATEGORY_FOCUS）。
-PROMPT_VERSION = "review-v5"
+#: v6：点评文案双语化——在中文字段之外并行输出英文字段（comment_en / issues_en /
+#:     post_process[].param_en / value_en）。**必须递增**：缓存 key 含此版本号，
+#:     不递增的话旧缓存（纯中文）会被命中，英文界面拿不到英文点评。
+PROMPT_VERSION = "review-v6"
 
 #: 按题材注入的评审侧重。只影响「看什么」，不改四维 schema 与输出格式。
 #: 参考 HumanAesExpert（人像 12 维）与各题材摄影评审惯例，压缩成一句话。
@@ -83,10 +86,19 @@ REVIEW_SCHEMA: dict[str, Any] = {
             "type": "string",
             "description": "中文 2~3 句整体点评，具体指出优缺点，不要空泛赞美",
         },
+        "comment_en": {
+            "type": "string",
+            "description": "与 comment 内容一致的英文点评，2~3 句地道英文",
+        },
         "issues": {
             "type": "array",
             "items": {"type": "string"},
-            "description": "明确的问题清单，每条一句话",
+            "description": "明确的问题清单，每条一句话（中文）",
+        },
+        "issues_en": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "与 issues 逐条对应的英文问题清单，条数与顺序一致",
         },
         "post_process": {
             "type": "array",
@@ -94,18 +106,21 @@ REVIEW_SCHEMA: dict[str, Any] = {
                 "type": "object",
                 "properties": {
                     "tool": {"type": "string", "description": "如 Lightroom / Capture One"},
-                    "param": {"type": "string", "description": "如 曝光 / 高光 / 阴影 / 色温 / 清晰度 / 裁切"},
-                    "value": {"type": "string", "description": "如 +0.3EV / -30 / 4:5 / 沿垂直线校正"},
+                    "param": {"type": "string", "description": "如 曝光 / 高光 / 阴影 / 色温 / 清晰度 / 裁切（中文）"},
+                    "param_en": {"type": "string", "description": "param 的英文，如 Exposure / Highlights / Shadow / Temperature / Clarity / Crop"},
+                    "value": {"type": "string", "description": "如 +0.3EV / -30 / 4:5 / 沿垂直线校正（中文）"},
+                    "value_en": {"type": "string", "description": "value 的英文，如 +0.3EV / -30 / 4:5 / straighten vertical lines"},
                 },
                 "required": ["tool", "param", "value"],
-                "additionalProperties": False,
+                "additionalProperties": True,
             },
-            "description": "参数级后期建议，给具体数值",
+            "description": "参数级后期建议，给具体数值；param_en/value_en 为可选英文字段",
         },
         "keep": {"type": "boolean", "description": "是否建议保留"},
     },
+    # 英文字段设为可选：模型偶尔漏给时，前端会自动回退中文，不至于整条点评判失败。
     "required": ["category", "dimensions", "comment", "issues", "post_process", "keep"],
-    "additionalProperties": False,
+    "additionalProperties": True,
 }
 
 
@@ -124,9 +139,18 @@ REVIEW_PROMPT = """你是一位资深摄影评审兼后期指导。请评审这�
    - aesthetic 美学：色彩、氛围、情绪、故事感
    若某个维度确实无法判断，填 null，不要编造。
 3. comment：中文 2~3 句整体点评，先说优点再说缺点，具体到画面元素。
-4. issues：明确的问题清单，每条一句话。
+   comment_en：把 comment 翻译成地道英文（2~3 句，意思一致，不要逐字硬译）。
+4. issues：明确的问题清单，每条一句话（中文）。
+   issues_en：把 issues 逐条翻译成英文，条数与顺序必须与 issues 一一对应。
 5. post_process：后期建议，必须是可直接照做的参数级建议（如 曝光 +0.3EV、高光 -30、色温 -200K、清晰度 +15、裁切 4:5）。给不出就少给，不要泛泛而谈。
+   每条建议除了 tool/param/value（中文），还要给 param_en / value_en（英文）：
+   param_en 用 Lightroom 英文界面术语（Exposure / Highlights / Shadows / Temperature / Clarity / Crop 等），
+   value_en 保留数值与单位，只把中文说明换成英文（如「沿垂直线校正」→ straighten vertical lines）。
 6. keep：是否建议保留这张照片。
+
+【语言要求】comment / comment_en、issues / issues_en、post_process 的 param / param_en 与 value / value_en
+必须成对输出：中文给中国用户看，英文给英文界面用户看，两者表达同一个意思。英文字段不要省略。
+tool 字段是软件名（Lightroom / Capture One），保持原样不需翻译。
 
 只输出一个 JSON 对象，不要 markdown 代码块，不要任何解释文字。"""
 
@@ -161,11 +185,13 @@ def build_schema_hint() -> str:
                     "aesthetic": 88,
                 },
                 "comment": "侧逆光下人物轮廓清晰，眼神到位；背景略杂乱，右上角有干扰元素。",
+                "comment_en": "Rim light defines the subject's silhouette with an engaging gaze; the background is slightly busy, with a distracting element in the upper right.",
                 "issues": ["右侧背景有杂乱物体", "肤色略偏黄"],
+                "issues_en": ["Cluttered object in the background on the right", "Skin tone slightly yellow"],
                 "post_process": [
-                    {"tool": "Lightroom", "param": "曝光", "value": "+0.3EV"},
-                    {"tool": "Lightroom", "param": "色温", "value": "-200K"},
-                    {"tool": "Lightroom", "param": "裁切", "value": "4:5 并右移主体"},
+                    {"tool": "Lightroom", "param": "曝光", "param_en": "Exposure", "value": "+0.3EV", "value_en": "+0.3EV"},
+                    {"tool": "Lightroom", "param": "色温", "param_en": "Temperature", "value": "-200K", "value_en": "-200K"},
+                    {"tool": "Lightroom", "param": "裁切", "param_en": "Crop", "value": "4:5 并右移主体", "value_en": "4:5 and shift subject right"},
                 ],
                 "keep": True,
             },
@@ -203,6 +229,16 @@ def validate_review(obj: dict[str, Any]) -> tuple[bool, list[str]]:
 
     if not isinstance(obj.get("issues", []), list):
         problems.append("issues 不是数组")
+    # 英文字段可选（模型偶尔漏给时前端回退中文），但给了就必须是正确类型，
+    # 否则说明模型输出错乱，应当让上层降级而不是把脏数据展示给用户。
+    if "comment_en" in obj and not isinstance(obj["comment_en"], str):
+        problems.append("comment_en 不是字符串")
+    if "issues_en" in obj:
+        if not isinstance(obj["issues_en"], list):
+            problems.append("issues_en 不是数组")
+        elif not all(isinstance(x, str) for x in obj["issues_en"]):
+            problems.append("issues_en 含非字符串项")
+
     pp = obj.get("post_process", [])
     if not isinstance(pp, list):
         problems.append("post_process 不是数组")
@@ -211,5 +247,9 @@ def validate_review(obj: dict[str, Any]) -> tuple[bool, list[str]]:
             if not isinstance(item, dict) or "param" not in item or "value" not in item:
                 problems.append("post_process 项缺少 param/value")
                 break
+            for key in ("param_en", "value_en"):
+                if key in item and not isinstance(item[key], str):
+                    problems.append(f"post_process 项 {key} 不是字符串")
+                    break
 
     return (not problems), problems

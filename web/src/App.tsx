@@ -5,6 +5,7 @@ import {
   PhotoBrief, PhotoDetail, StatusResponse,
 } from './lib/api'
 import './styles.css'
+import { useI18n } from './i18n'
 
 /* -------------------------------------------------------------------------- */
 /* 内联 SVG 图标：统一 1.7px 线性描边，颜色继承 currentColor，自动适配明暗主题。 */
@@ -50,11 +51,11 @@ function Icon({ name, size = 16, className = '' }: { name: IconName; size?: numb
 }
 
 const STEPS = [
-  { no: '01', key: 'setup', target: 'setup', title: '源与目标', desc: '选择路径与输出方式', danger: false },
-  { no: '02', key: 'scan', target: 'score', title: '扫描分类', desc: '递归扫描与题材识别', danger: false },
-  { no: '03', key: 'score', target: 'score', title: '本地评分', desc: '四维打分与连拍去重', danger: false },
-  { no: '04', key: 'export', target: 'export', title: '筛选导出', desc: '阈值筛选与安全落盘', danger: false },
-  { no: '05', key: 'delete', target: 'delete', title: '物理删除', desc: '不可逆 · 不进回收站', danger: true },
+  { no: '01', key: 'setup', target: 'setup', title: "源与目标", desc: "选择路径与输出方式", danger: false },
+  { no: '02', key: 'scan', target: 'score', title: "扫描分类", desc: "递归扫描与题材识别", danger: false },
+  { no: '03', key: 'score', target: 'score', title: "本地评分", desc: "四维打分与连拍去重", danger: false },
+  { no: '04', key: 'export', target: 'export', title: "筛选导出", desc: "阈值筛选与安全落盘", danger: false },
+  { no: '05', key: 'delete', target: 'delete', title: "物理删除", desc: "不可逆 · 不进回收站", danger: true },
 ] as const
 
 type StepKey = typeof STEPS[number]['key']
@@ -62,8 +63,8 @@ type StepKey = typeof STEPS[number]['key']
 const DIM_KEYS = ['technical', 'perceptual', 'composition', 'aesthetic'] as const
 
 const STAGE_LABELS: Record<string, string> = {
-  scan: '扫描文件', analyze: '本地评分', fuse: '融合去重',
-  llm: '大模型点评', export: '导出', done: '完成', error: '出错',
+  scan: "扫描文件", analyze: "本地评分", fuse: "融合去重",
+  llm: "大模型点评", export: "导出", done: "完成", error: "出错",
 }
 
 /** 源目录未显式指定目标时，默认输出到源目录下的 like/。 */
@@ -96,6 +97,7 @@ function starText(star: number): string {
 
 /** 分数环：SVG 圆环按总分填充，颜色随分数档位变化。 */
 function ScoreRing({ score, size = 88 }: { score: number | null; size?: number }) {
+  const { t } = useI18n()
   const val = score == null || !Number.isFinite(score) ? null : Math.max(0, Math.min(100, score))
   const r = 42
   const circumference = 2 * Math.PI * r
@@ -103,7 +105,7 @@ function ScoreRing({ score, size = 88 }: { score: number | null; size?: number }
   return (
     <svg className={`score-ring tier-${val == null ? 'na' : scoreToStar(val)}`}
       width={size} height={size} viewBox="0 0 100 100" role="img"
-      aria-label={val == null ? '尚未评分' : `总分 ${Math.round(val)}`}>
+      aria-label={val == null ? t('尚未评分') : t('总分 {0}', Math.round(val))}>
       <circle className="ring-track" cx="50" cy="50" r={r} />
       {val != null && (
         <circle className="ring-value" cx="50" cy="50" r={r}
@@ -133,28 +135,33 @@ const FORMAT_OPTIONS = [
   { value: 'webp', label: 'WebP' },
   { value: 'tif', label: 'TIFF' },
   { value: 'bmp', label: 'BMP' },
-  { value: 'raw', label: '全部 RAW' },
-  { value: 'nef', label: 'NEF · 尼康' },
-  { value: 'nrw', label: 'NRW · 尼康' },
-  { value: 'cr3', label: 'CR3 · 佳能' },
-  { value: 'cr2', label: 'CR2 · 佳能' },
-  { value: 'crw', label: 'CRW · 佳能' },
-  { value: 'arw', label: 'ARW · 索尼' },
-  { value: 'sr2', label: 'SR2 · 索尼' },
-  { value: 'raf', label: 'RAF · 富士' },
-  { value: 'orf', label: 'ORF · 奥林巴斯' },
-  { value: 'rw2', label: 'RW2 · 松下' },
-  { value: 'rwl', label: 'RWL · 徕卡' },
-  { value: 'pef', label: 'PEF · 宾得' },
-  { value: 'ptx', label: 'PTX · 宾得' },
-  { value: 'dng', label: 'DNG · 通用' },
-  { value: 'x3f', label: 'X3F · 适马' },
-  { value: 'srw', label: 'SRW · 三星' },
-  { value: '3fr', label: '3FR · 哈苏' },
-  { value: 'iiq', label: 'IIQ · 飞思' },
+  { value: 'raw', label: "全部 RAW" },
+  { value: 'nef', label: "NEF · 尼康" },
+  { value: 'nrw', label: "NRW · 尼康" },
+  { value: 'cr3', label: "CR3 · 佳能" },
+  { value: 'cr2', label: "CR2 · 佳能" },
+  { value: 'crw', label: "CRW · 佳能" },
+  { value: 'arw', label: "ARW · 索尼" },
+  { value: 'sr2', label: "SR2 · 索尼" },
+  { value: 'raf', label: "RAF · 富士" },
+  { value: 'orf', label: "ORF · 奥林巴斯" },
+  { value: 'rw2', label: "RW2 · 松下" },
+  { value: 'rwl', label: "RWL · 徕卡" },
+  { value: 'pef', label: "PEF · 宾得" },
+  { value: 'ptx', label: "PTX · 宾得" },
+  { value: 'dng', label: "DNG · 通用" },
+  { value: 'x3f', label: "X3F · 适马" },
+  { value: 'srw', label: "SRW · 三星" },
+  { value: '3fr', label: "3FR · 哈苏" },
+  { value: 'iiq', label: "IIQ · 飞思" },
 ]
 
 export default function App() {
+  const { t, tl, lang, toggleLang } = useI18n()
+  // 大模型点评文案按界面语言选择：英文模式优先英文字段，缺失/为空时回退中文。
+  // 这样旧缓存（纯中文 payload）和模型偶尔漏给英文字段的情况都能正常显示。
+  const pickText = (zh?: string, en?: string): string =>
+    lang === 'en' && en && en.trim() ? en : (zh ?? '')
   const [theme, setTheme] = useState<'light' | 'dark'>('light')
   const [step, setStep] = useState<StepKey>('setup')
   const [cfg, setCfg] = useState<AppConfig | null>(null)
@@ -273,7 +280,7 @@ export default function App() {
   // 目标目录：优先用户显式设置 → 源目录下的 like/ → 空（未选源目录时）
   const effectiveTarget = cfg?.target_dir || likeDirOf(cfg?.source_dir) || cfg?.default_target_dir || ''
   /** 导出范围说明：跟随当前视图，避免用户误以为导的是当前源目录。 */
-  const scopeLabel = view === 'favorite' ? '收藏' : view === 'history' ? '历史评分' : '本次扫描结果'
+  const scopeLabel = view === 'favorite' ? t("收藏") : view === 'history' ? t("历史评分") : t("本次扫描结果")
   /** 当前生效的分数筛选：选了星级就以星级区间为准，否则用最低分滑块。 */
   const scoreFilter = useMemo(
     () => filterStar > 0
@@ -283,17 +290,17 @@ export default function App() {
   )
   /** 评分状态筛选项的中文标签（筛选摘要与下拉框共用）。 */
   const SCORE_STATUS_LABEL: Record<string, string> = {
-    unscored: '未评分', local: '已本地评分', ai: '已AI评分',
+    unscored: t("未评分"), local: t("已本地评分"), ai: t("已AI评分"),
   }
   /** 当前生效的列表筛选条件摘要，用于「按筛选条件导出」的所见即所得说明。 */
   const filterDesc = [
-    filterCat ? `分类「${cfg?.categories[filterCat] || filterCat}」` : '',
-    scoreStatus ? `评分状态「${SCORE_STATUS_LABEL[scoreStatus] || scoreStatus}」` : '',
-    filterStar > 0 ? `${filterStar} 星` : minScore > 0 ? `最低 ${minScore} 分` : '',
-    dateFrom ? `${dateFrom} 起` : '',
-    dateTo ? `${dateTo} 止` : '',
-    formatFilter ? `格式 ${formatFilter}` : '',
-    search.trim() ? `文件名含「${search.trim()}」` : '',
+    filterCat ? t("分类「{0}」", tl(cfg?.categories[filterCat] || filterCat)) : '',
+    scoreStatus ? t("评分状态「{0}」", SCORE_STATUS_LABEL[scoreStatus] || scoreStatus) : '',
+    filterStar > 0 ? t("{0} 星", filterStar) : minScore > 0 ? t("最低 {0} 分", minScore) : '',
+    dateFrom ? t("{0} 起", dateFrom) : '',
+    dateTo ? t("{0} 止", dateTo) : '',
+    formatFilter ? t("格式 {0}", formatFilter) : '',
+    search.trim() ? t("文件名含「{0}」", search.trim()) : '',
   ].filter(Boolean).join(' · ')
 
   const notify = useCallback((text: string, kind: 'ok' | 'error' = 'ok') => {
@@ -481,7 +488,7 @@ export default function App() {
         if (!r.job.running && r.job.done) {
           api.getConfig().then(setCfg).catch(() => {})
           api.getStatus().then(setStatus).catch(() => {})
-          notify(`本地模型已下载并自动启用：${r.models.find((m) => m.active)?.name || '未知模型'}`)
+          notify(t("本地模型已下载并自动启用：{0}", r.models.find((m) => m.active)?.name || '未知模型'))
         }
       }).catch(() => {})
     }, 800)
@@ -496,11 +503,11 @@ export default function App() {
     if (wasRunning.current && !job.running) {
       refreshPhotos()
       api.getStatus().then(setStatus).catch(() => {})
-      if (job.stage === 'error') notify(`处理失败：${job.detail}`, 'error')
+      if (job.stage === 'error') notify(t("处理失败：{0}", job.detail), 'error')
       else if (job.stage === 'done') {
         // 用户刚操作完（如导出成功）时，迟到的任务完成提示不覆盖已有结果
         const showing = toastRef.current
-        if (!showing || showing.until <= Date.now()) notify('扫描与评分完成')
+        if (!showing || showing.until <= Date.now()) notify(t("扫描与评分完成"))
       }
     }
     wasRunning.current = job.running
@@ -589,7 +596,7 @@ export default function App() {
     }))
     try {
       const r = await api.toggleFavorite(p.id)
-      if (r.favorite !== next) throw new Error('收藏状态未生效')
+      if (r.favorite !== next) throw new Error(t("收藏状态未生效"))
       // 收藏视图里取消收藏 → 从当前列表移除
       if (view === 'favorite' && !next) refreshPhotos()
     } catch (e) {
@@ -651,9 +658,9 @@ export default function App() {
         ...prev,
         [groupId]: (prev[groupId] || []).map(mark),
       }))
-      notify(`已将 ${member.name} 设为该组代表并置顶`)
+      notify(t("已将 {0} 设为该组代表并置顶", member.name))
     } catch (e) {
-      notify(`置顶失败：${String(e)}`, 'error')
+      notify(t("置顶失败：{0}", String(e)), 'error')
     }
   }
 
@@ -764,7 +771,7 @@ export default function App() {
       await api.scan({ source_dir: cfg?.source_dir })
       setHideDoneStrip(false)
       setStep('score')
-      notify('扫描已启动')
+      notify(t("扫描已启动"))
     } catch (e) {
       notify(String(e), 'error')
     } finally {
@@ -794,7 +801,7 @@ export default function App() {
       await api.rescore({ source_dir: cfg?.source_dir })
       setHideDoneStrip(false)
       setStep('score')
-      notify('重新评分已启动，将使用最新算法重新计算')
+      notify(t("重新评分已启动，将使用最新算法重新计算"))
     } catch (e) {
       notify(String(e), 'error')
     } finally {
@@ -815,7 +822,7 @@ export default function App() {
       // 后端要等轮到这张时才上报 photo_id；点击后先在对应缩略图上启动
       // 进度环，等待模型期间也有持续推进的百分比，而不是静态「AI」字样。
       animateThumb(photoId, 'review')
-      notify('AI 点评已提交，正在等待模型返回…')
+      notify(t("AI 点评已提交，正在等待模型返回…"))
       let seenRunning = false
       const poll = window.setInterval(async () => {
         try {
@@ -834,14 +841,14 @@ export default function App() {
             refreshPhotos()
             api.getStatus().then(setStatus).catch(() => {})
             if (j.stage === 'error') {
-              notify(`AI 点评失败：${j.detail}`, 'error')
+              notify(t("AI 点评失败：{0}", j.detail), 'error')
             } else {
               try {
                 const d = JSON.parse(j.detail || '{}')
                 notify(d.total
-                  ? `AI 点评完成（${d.ok}/${d.total} 成功）`
-                  : 'AI 点评完成')
-              } catch { notify('AI 点评完成') }
+                  ? t("AI 点评完成（{0}/{1} 成功）", d.ok, d.total)
+                  : t("AI 点评完成"))
+              } catch { notify(t("AI 点评完成")) }
             }
           }
         } catch { /* 轮询失败继续等 */ }
@@ -877,14 +884,14 @@ export default function App() {
   const openBatchReview = async (mode: 'filter' | 'selected') => {
     if (!cfg?.llm_has_key) { setShowLlm(true); return }
     if (mode === 'selected' && selected.size === 0) {
-      notify('请先勾选要点评的照片', 'error')
+      notify(t("请先勾选要点评的照片"), 'error')
       return
     }
     try {
       setBusy(true)
       const payload = reviewPayload(mode)
       const r = await api.reviewCount(payload)
-      if (r.count === 0) { notify('没有符合当前条件的照片', 'error'); return }
+      if (r.count === 0) { notify(t("没有符合当前条件的照片"), 'error'); return }
       setBatchReviewCount(r.count)
       setBatchReviewMode(r.mode)
       setBatchReviewPending(mode)
@@ -903,7 +910,7 @@ export default function App() {
       const submittedAt = Date.now()
       await api.review(reviewPayload(batchReviewPending))
       setShowBatchReview(false)
-      notify(`已提交 ${batchReviewCount} 张点评，正在处理…`)
+      notify(t("已提交 {0} 张点评，正在处理…", batchReviewCount))
       // 全局 job 轮询（每 900ms）会推进度；这里单独轮询检测结果完成
       let seenRunning = false
       const poll = window.setInterval(async () => {
@@ -917,12 +924,12 @@ export default function App() {
             clearThumbAll()
             refreshPhotos()
             api.getStatus().then(setStatus).catch(() => {})
-            if (j.stage === 'error') notify(`AI 点评失败：${j.detail}`, 'error')
+            if (j.stage === 'error') notify(t("AI 点评失败：{0}", j.detail), 'error')
             else {
               try {
                 const d = JSON.parse(j.detail || '{}')
-                notify(d.total ? `AI 点评完成（${d.ok}/${d.total} 成功）` : 'AI 点评完成')
-              } catch { notify('AI 点评完成') }
+                notify(d.total ? t("AI 点评完成（{0}/{1} 成功）", d.ok, d.total) : t("AI 点评完成"))
+              } catch { notify(t("AI 点评完成")) }
             }
           }
         } catch { /* 轮询失败继续等 */ }
@@ -996,7 +1003,12 @@ export default function App() {
         write_sidecar: writeSidecar,
         write_reports: writeReports,
       })
-      notify(`导出成功：${r.copied + r.moved} 张照片${r.raw_copied ? ` + ${r.raw_copied} 张底片` : ''}${r.sidecars + (r.raw_sidecars || 0) ? `，XMP ${r.sidecars + (r.raw_sidecars || 0)} 个` : ''}${r.failed ? `，${r.failed} 失败` : ''}`)
+      notify(
+        t('导出成功：{0} 张照片', r.copied + r.moved)
+        + (r.raw_copied ? t(' 和 {0} 张 RAW 底片', r.raw_copied) : '')
+        + ((r.sidecars + (r.raw_sidecars || 0)) ? t('，XMP {0} 个', r.sidecars + (r.raw_sidecars || 0)) : '')
+        + (r.failed ? t('，{0} 失败', r.failed) : '')
+      )
       setHideDoneStrip(true)
       setShowExport(false)
     } catch (e) {
@@ -1060,7 +1072,11 @@ export default function App() {
     try {
       setBusy(true)
       const r = await api.deleteRun({ ...deleteArgs(), confirm: true })
-      notify(`删除成功：${r.deleted} 张照片${r.raw_deleted ? ` + ${r.raw_deleted} 张底片` : ''}${r.failed_count ? `，${r.failed_count} 失败` : ''}`)
+      notify(
+        t('删除成功：{0} 张照片', r.deleted)
+        + (r.raw_deleted ? t(' 和 {0} 张 RAW 底片', r.raw_deleted) : '')
+        + (r.failed_count ? t('，{0} 失败', r.failed_count) : '')
+      )
       afterDeleted(deletePlan.items.map((i) => i.photo_id))
       setShowDelete(false)
       setDeletePlan(null)
@@ -1073,7 +1089,7 @@ export default function App() {
 
   /** 全屏预览里的单张物理删除：带二次确认，底片目录沿用删除卡片里的设置。 */
   const deleteOne = async (p: PhotoBrief) => {
-    if (!window.confirm(`确定要永久删除「${p.name}」吗？此操作不可恢复、不进回收站。`)) return
+    if (!window.confirm(t("确定要永久删除「{0}」吗？此操作不可恢复、不进回收站。", p.name))) return
     try {
       setBusy(true)
       const r = await api.deleteRun({
@@ -1082,7 +1098,11 @@ export default function App() {
         delete_raw: deleteRaw, raw_source_dir: deleteRaw ? deleteRawDir || undefined : undefined,
         confirm: true,
       })
-      notify(`已永久删除「${p.name}」${r.raw_deleted ? ` + ${r.raw_deleted} 张底片` : ''}${r.failed_count ? `，${r.failed_count} 失败` : ''}`)
+      notify(
+        t('已永久删除「{0}」', p.name)
+        + (r.raw_deleted ? t(' 和 {0} 张 RAW 底片', r.raw_deleted) : '')
+        + (r.failed_count ? t('，{0} 失败', r.failed_count) : '')
+      )
       afterDeleted([p.id])
     } catch (e) {
       notify(String(e), 'error')
@@ -1096,7 +1116,7 @@ export default function App() {
     const v = starToScore(star)
     try {
       await api.setOverride({ photo_id: p.id, total_score: v })
-      notify(`已覆写为 ${star} 星（${v} 分）`)
+      notify(t("已覆写为 {0} 星（{1} 分）", star, v))
       refreshPhotos()
     } catch (e) {
       notify(String(e), 'error')
@@ -1292,24 +1312,30 @@ export default function App() {
         <div className="brand">
           <span className="brand-mark" />
           <span className="brand-name">PhotoCurator</span>
-          <span className="brand-sub">影像筛选工作台</span>
+          <span className="brand-sub">{t("影像筛选工作台")}</span>
         </div>
         <div className="appbar-div" />
         <div className="batch">
           {status?.source_root ? (
-            <>批次 <b>{status.source_root.split(/[\\/]/).slice(-1)[0]}</b> · {status.db.photos} 张</>
+            <>{t("批次")}<b>{status.source_root.split(/[\\/]/).slice(-1)[0]}</b> · {status.db.photos} {t('张')}</>
           ) : (
-            '未选择源目录'
+            t("未选择源目录")
           )}
         </div>
         <div className="appbar-actions">
-          <button className="icon-btn" onClick={() => setShowSpec(true)} title="设计规范" aria-label="设计规范"><Icon name="spec" /></button>
+          <button
+            className={`lang-btn${lang === 'en' ? ' is-en' : ''}`}
+            onClick={toggleLang}
+            title={t('切换语言')}
+            aria-label={t('切换语言')}
+          >{lang === 'zh' ? '中' : 'EN'}</button>
+          <button className="icon-btn" onClick={() => setShowSpec(true)} title={t("设计规范")} aria-label={t("设计规范")}><Icon name="spec" /></button>
           <button
             className="icon-btn"
             aria-pressed={theme === 'dark'}
             onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}
-            title={theme === 'light' ? '切换到暗色主题' : '切换到浅色主题'}
-            aria-label={theme === 'light' ? '切换到暗色主题' : '切换到浅色主题'}
+            title={theme === 'light' ? t("切换到暗色主题") : t("切换到浅色主题")}
+            aria-label={theme === 'light' ? t("切换到暗色主题") : t("切换到浅色主题")}
           >
             <Icon name={theme === 'light' ? 'moon' : 'sun'} />
           </button>
@@ -1319,7 +1345,7 @@ export default function App() {
       <div className="workspace">
         {/* ============ rail ============ */}
         <nav className="rail">
-          <div className="rail-title">工作流</div>
+          <div className="rail-title">{t("工作流")}</div>
           {STEPS.map((s) => (
             <button
               key={s.key}
@@ -1332,22 +1358,22 @@ export default function App() {
               }}
             >
               <span className="step-no">{s.no}</span>
-              <span className="step-title">{s.title}</span>
-              <span className="step-desc">{s.desc}</span>
+              <span className="step-title">{t(s.title)}</span>
+              <span className="step-desc">{t(s.desc)}</span>
             </button>
           ))}
           <div className="rail-note">
-            <strong>运行状态</strong><br />
-            在线模型 {(status?.cost?.model || cfg?.llm_model || '未配置').replace(/^MiniMax-/, '')}<br />
-            本地增强 {(() => {
+            <strong>{t("运行状态")}</strong><br />
+            {t('在线模型')} {(status?.cost?.model || cfg?.llm_model || t("未配置")).replace(/^MiniMax-/, '')}<br />
+            {t('本地增强')} {(() => {
               const le = status?.local_enhance
-              if (le?.enabled) return `已启用（${le.ready_metrics.length} 个模型 · 融合）`
-              if (le?.pending_metrics?.length) return `已勾选待安装（${le.pending_metrics.length} 个）`
-              return '未启用（可选）'
+              if (le?.enabled) return t("已启用（{0} 个模型 · 融合）", le.ready_metrics.length)
+              if (le?.pending_metrics?.length) return t("已勾选待安装（{0} 个）", le.pending_metrics.length)
+              return t("未启用（可选）")
             })()}<br />
-            评分模式 {status?.score_mode === 'percentile' ? '批内分位（相对）' : '绝对分（不随批次变化）'}<br />
-            分类器 {status?.classifier_status.clip_available ? 'CLIP' : '启发式'}<br />
-            已点评 {status?.db.llm_reviews ?? 0} 张
+            {t('评分模式')} {status?.score_mode === 'percentile' ? t("批内分位（相对）") : t("绝对分（不随批次变化）")}<br />
+            {t('分类器')} {status?.classifier_status.clip_available ? 'CLIP' : t("启发式")}<br />
+            {t('已点评')} {status?.db.llm_reviews ?? 0} {t('张')}
           </div>
         </nav>
 
@@ -1357,16 +1383,13 @@ export default function App() {
           <section className="section" id="setup">
             <div className="sec-head">
               <span className="sec-kicker">01</span>
-              <h2 className="sec-title">源与目标</h2>
-              <span className="sec-note">默认输出到源目录下的 like/</span>
+              <h2 className="sec-title">{t("源与目标")}</h2>
+              <span className="sec-note">{t("默认输出到源目录下的 like/")}</span>
             </div>
-            <p className="hint">
-              选择待筛选的照片目录。默认输出到源目录下的 <code>like/</code>；
-              目标目录与复制/移动方式在第 04 步「筛选导出」中设置。
-            </p>
+            <p className="hint">{t("选择待筛选的照片目录。默认输出到源目录下的")}<code>like/</code>{t("；\n              目标目录与复制/移动方式在第 04 步「筛选导出」中设置。")}</p>
             <div className="setup-grid">
               <div>
-                <label className="field-label" htmlFor="src">源目录</label>
+                <label className="field-label" htmlFor="src">{t("源目录")}</label>
                 <div className="path-row">
                   <input
                     id="src" className="path-input" value={cfg?.source_dir || ''}
@@ -1376,12 +1399,12 @@ export default function App() {
                   <button className="btn btn-sm" onClick={async () => {
                     const p = await pickFolder()
                     if (p) setCfg((c) => c ? { ...c, source_dir: p } : c)
-                    else notify('未能打开目录选择窗口', 'error')
-                  }}>浏览</button>
+                    else notify(t("未能打开目录选择窗口"), 'error')
+                  }}>{t("浏览")}</button>
                 </div>
               </div>
               <div>
-                <span className="field-label">大模型</span>
+                <span className="field-label">{t("大模型")}</span>
                 <label className="switch-wrap">
                   <span className="switch">
                     <input
@@ -1390,32 +1413,28 @@ export default function App() {
                     />
                     <span />
                   </span>
-                  使用大模型做语义点评
-                  {cfg?.llm_has_key ? '（已配置 Key）' : '（未配置 Key）'}
+                  {t('使用大模型做语义点评')}
+                  {cfg?.llm_has_key ? t("（已配置 Key）") : t("（未配置 Key）")}
                 </label>
               </div>
             </div>
 
             <div className="control-row" style={{ marginTop: 24 }}>
-              <button className="btn btn-primary" onClick={startScan} disabled={busy || !cfg?.source_dir}>
-                开始扫描
-              </button>
+              <button className="btn btn-primary" onClick={startScan} disabled={busy || !cfg?.source_dir}>{t("开始扫描")}</button>
               <button
                 className="btn"
                 onClick={startRescore}
                 disabled={busy || !cfg?.source_dir}
-                title="清空当前目录的旧评分并用最新算法重新评分（不重新扫描文件，大模型点评缓存保留）"
-              >
-                重新评分
-              </button>
-              <button className="btn" onClick={() => setShowLlm(true)}>大模型设置</button>
-              <button className="btn" onClick={() => setShowScoring(true)} title="评分基准、AI 权重与本地模型权重">评分模式</button>
+                title={t("清空当前目录的旧评分并用最新算法重新评分（不重新扫描文件，大模型点评缓存保留）")}
+              >{t("重新评分")}</button>
+              <button className="btn" onClick={() => setShowLlm(true)}>{t("大模型设置")}</button>
+              <button className="btn" onClick={() => setShowScoring(true)} title={t("评分基准、AI 权重与本地模型权重")}>{t("评分模式")}</button>
               <button className="btn btn-quiet" onClick={async () => {
                 try {
                   const h = await api.llmHealth()
-                  notify(h.ok ? `端点可用：${h.models?.slice(0, 3).join(', ')}` : `端点异常：${h.error}`, h.ok ? 'ok' : 'error')
+                  notify(h.ok ? t("端点可用：{0}", h.models?.slice(0, 3).join(', ') ?? '') : t("端点异常：{0}", h.error ?? ''), h.ok ? 'ok' : 'error')
                 } catch (e) { notify(String(e), 'error') }
-              }}>检测端点</button>
+              }}>{t("检测端点")}</button>
             </div>
           </section>
 
@@ -1423,8 +1442,8 @@ export default function App() {
           <section className="section" id="score">
             <div className="sec-head">
               <span className="sec-kicker">02 · 03</span>
-              <h2 className="sec-title">扫描 · 评分 · 筛选</h2>
-              <span className="sec-note">{photoTotal} 张{view === 'source' ? '（当前目录）' : view === 'favorite' ? '收藏' : '历史评分'}</span>
+              <h2 className="sec-title">{t("扫描 · 评分 · 筛选")}</h2>
+              <span className="sec-note">{photoTotal} {t('张')}{view === 'source' ? t("（当前目录）") : view === 'favorite' ? t("收藏") : t("历史评分")}</span>
             </div>
 
             {/* 视图切换：历史评分（默认）/ 收藏 / 当前扫描结果 */}
@@ -1432,51 +1451,50 @@ export default function App() {
               <button
                 className="chip" aria-pressed={view === 'history'}
                 onClick={() => setView('history')}
-              >历史评分 <span className="chip-count">{histStats.scored}</span></button>
+              >{t("历史评分")}<span className="chip-count">{histStats.scored}</span></button>
               <button
                 className="chip" aria-pressed={view === 'favorite'}
                 onClick={() => setView('favorite')}
-              ><Icon name="heart" size={14} /> 收藏 <span className="chip-count">{histStats.favorite}</span></button>
+              ><Icon name="heart" size={14} />{t("收藏")}<span className="chip-count">{histStats.favorite}</span></button>
               <button
                 className="chip" aria-pressed={view === 'source'}
                 onClick={() => setView('source')}
-              >当前扫描</button>
-              <span className="view-hint">启动默认显示历史评分，点击「开始扫描」切换到本次结果</span>
+              >{t("当前扫描")}</button>
+              <span className="view-hint">{t("启动默认显示历史评分，点击「开始扫描」切换到本次结果")}</span>
             </div>
 
             {job.running && (
               <div className="progress-line">
                 <div className="progress"><i style={{ width: `${progressPct}%` }} /></div>
                 <span className="progress-txt">
-                  {STAGE_LABELS[job.stage] || job.stage} {job.done}/{job.total} {progressPct}%
+                  {t(STAGE_LABELS[job.stage] || job.stage)} {job.done}/{job.total} {progressPct}%
                   {job.detail ? ` · ${job.detail}` : ''}
                 </span>
-                <button className="btn btn-sm" onClick={() => api.stop()}>中止</button>
+                <button className="btn btn-sm" onClick={() => api.stop()}>{t("中止")}</button>
               </div>
             )}
 
             {!job.running && job.stage === 'done' && lastResult && !hideDoneStrip && (
               <div className="done-strip">
-                完成：扫描 {lastResult.scanned ?? 0} 张 · 评分 {lastResult.scored ?? 0} 张 ·
-                分类 {lastResult.classified ?? 0} 张 · 相似组 {lastResult.groups ?? 0} ·
-                用时 {Number(lastResult.elapsed || 0).toFixed(1)}s
+                {t('完成')}：{t('扫描')} {lastResult.scanned ?? 0} {t('张')} · {t('评分')} {lastResult.scored ?? 0} {t('张')} ·
+                {t('分类')} {lastResult.classified ?? 0} {t('张')} · {t('相似组')} {lastResult.groups ?? 0} ·
+                {t('用时')} {Number(lastResult.elapsed || 0).toFixed(1)}s
               </div>
             )}
             {!job.running && job.stage === 'error' && (
-              <div className="error-strip">处理失败：{job.detail}</div>
+              <div className="error-strip">{t('处理失败：{0}', job.detail)}</div>
             )}
 
             <div className="control-row" style={{ margin: '16px 0' }}>
               <div className="chips">
-                <button className="chip" aria-pressed={filterCat === ''} onClick={() => setFilterCat('')}>
-                  全部<span className="chip-count">{photoTotal}</span>
+                <button className="chip" aria-pressed={filterCat === ''} onClick={() => setFilterCat('')}>{t("全部")}<span className="chip-count">{photoTotal}</span>
                 </button>
                 {Object.entries(cfg?.categories || {}).map(([k, label]) => (
                   <button
                     key={k} className="chip" aria-pressed={filterCat === k}
                     onClick={() => setFilterCat(filterCat === k ? '' : k)}
                   >
-                    {label}<span className="chip-count">{catCounts[k] || 0}</span>
+                    {tl(label)}<span className="chip-count">{catCounts[k] || 0}</span>
                   </button>
                 ))}
               </div>
@@ -1484,7 +1502,7 @@ export default function App() {
 
             <div className="filter-bar">
               <div className="filter-group">
-                <label className="field-label" style={{ margin: 0 }}>最低分</label>
+                <label className="field-label" style={{ margin: 0 }}>{t("最低分")}</label>
                 <input
                   type="range" min={0} max={100} value={minScore}
                   onChange={(e) => setMinScore(Number(e.target.value))}
@@ -1492,22 +1510,22 @@ export default function App() {
                 />
                 <span className="progress-txt">{minScore}</span>
                 {minScore > 0 && (
-                  <button className="btn btn-sm btn-quiet" onClick={() => setMinScore(0)}>清除</button>
+                  <button className="btn btn-sm btn-quiet" onClick={() => setMinScore(0)}>{t("清除")}</button>
                 )}
               </div>
 
               <div className="filter-group">
-                <label className="field-label" style={{ margin: 0 }}>评分状态</label>
+                <label className="field-label" style={{ margin: 0 }}>{t("评分状态")}</label>
                 <select
                   className="path-input status-select"
                   value={scoreStatus}
                   onChange={(e) => setScoreStatus(e.target.value)}
-                  aria-label="按评分状态筛选"
+                  aria-label={t("按评分状态筛选")}
                 >
-                  <option value="">全部</option>
-                  <option value="unscored">未评分</option>
-                  <option value="local">已本地评分</option>
-                  <option value="ai">已AI评分</option>
+                  <option value="">{t("全部")}</option>
+                  <option value="unscored">{t("未评分")}</option>
+                  <option value="local">{t("已本地评分")}</option>
+                  <option value="ai">{t("已AI评分")}</option>
                 </select>
               </div>
 
@@ -1516,46 +1534,46 @@ export default function App() {
                   className={`btn btn-sm advanced-trigger${showAdvanced ? ' is-open' : ''}${hasActiveFilter ? ' has-active' : ''}`}
                   aria-expanded={showAdvanced}
                   onClick={() => setShowAdvanced((v) => !v)}
-                ><Icon name="filter" size={14} /> 高级筛选{hasActiveFilter && <i className="adv-dot" />}<Icon name="caret" size={13} className={showAdvanced ? 'flip' : ''} /></button>
+                ><Icon name="filter" size={14} /> {t('高级筛选')}{hasActiveFilter && <i className="adv-dot" />}<Icon name="caret" size={13} className={showAdvanced ? 'flip' : ''} /></button>
               </div>
 
               <div className="sort-bar">
-                <label className="field-label" style={{ margin: 0 }}>排序</label>
+                <label className="field-label" style={{ margin: 0 }}>{t("排序")}</label>
                 <select
                   className="select" value={sortBy}
                   onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
                 >
-                  <option value="total">按分数</option>
-                  <option value="name">按名称</option>
-                  <option value="size">按大小</option>
-                  <option value="taken">按拍摄时间</option>
+                  <option value="total">{t("按分数")}</option>
+                  <option value="name">{t("按名称")}</option>
+                  <option value="size">{t("按大小")}</option>
+                  <option value="taken">{t("按拍摄时间")}</option>
                 </select>
                 <button
                   className="btn btn-sm btn-quiet sort-dir"
-                  title={sortDir === 'desc' ? '当前：降序，点击切换为升序' : '当前：升序，点击切换为降序'}
+                  title={sortDir === 'desc' ? t("当前：降序，点击切换为升序") : t("当前：升序，点击切换为降序")}
                   onClick={() => setSortDir(sortDir === 'desc' ? 'asc' : 'desc')}
-                ><Icon name={sortDir === 'desc' ? 'sortDown' : 'sortUp'} size={14} /> {sortDir === 'desc' ? '降序' : '升序'}</button>
+                ><Icon name={sortDir === 'desc' ? 'sortDown' : 'sortUp'} size={14} /> {sortDir === 'desc' ? t("降序") : t("升序")}</button>
                 <button
                   className="btn btn-sm btn-quiet"
                   disabled={photos.length === 0} onClick={selectAll}
-                  title="全选当前已加载的照片（Ctrl+A）"
-                >全选</button>
+                  title={t("全选当前已加载的照片（Ctrl+A）")}
+                >{t("全选")}</button>
                 <button
                   className="btn btn-sm btn-quiet"
                   disabled={selected.size === 0} onClick={clearSelection}
-                >取消全选{selected.size > 0 ? ` (${selected.size})` : ''}</button>
+                >{t('取消全选')}{selected.size > 0 ? ` (${selected.size})` : ''}</button>
                 <span
                   className="select-hint"
                   role="note"
-                  title="选择操作：单击=单选 · Ctrl+单击=加选 · Shift+单击=选区间 · Ctrl+Shift+单击=追加区间"
+                  title={t("选择操作：单击=单选 · Ctrl+单击=加选 · Shift+单击=选区间 · Ctrl+Shift+单击=追加区间")}
                 >?</span>
                 <span className="review-menu">
                   <button
                     className="btn btn-sm btn-review review-trigger"
                     disabled={busy || job.running || (photoTotal === 0 && selected.size === 0)}
                     onClick={() => setShowReviewMenu((v) => !v)}
-                    title="批量 AI 点评（已点评的走缓存，不重复计费）"
-                  ><Icon name="sparkle" size={14} /> 一键 AI 点评<Icon name="caret" size={13} /></button>
+                    title={t("批量 AI 点评（已点评的走缓存，不重复计费）")}
+                  ><Icon name="sparkle" size={14} />{t("一键 AI 点评")}<Icon name="caret" size={13} /></button>
                   {showReviewMenu && (
                     <>
                       <div className="menu-backdrop" onClick={() => setShowReviewMenu(false)} />
@@ -1564,19 +1582,19 @@ export default function App() {
                           className="review-option"
                           disabled={busy || job.running || photoTotal === 0}
                           onClick={() => { setShowReviewMenu(false); void openBatchReview('filter') }}
-                          title="对当前筛选结果做 AI 点评"
+                          title={t("对当前筛选结果做 AI 点评")}
                         >
-                          <span>按筛选结果</span>
-                          <small>{photoTotal} 张</small>
+                          <span>{t("按筛选结果")}</span>
+                          <small>{photoTotal} {t('张')}</small>
                         </button>
                         <button
                           className="review-option"
                           disabled={busy || job.running || selected.size === 0}
                           onClick={() => { setShowReviewMenu(false); void openBatchReview('selected') }}
-                          title="对勾选的照片做 AI 点评"
+                          title={t("对勾选的照片做 AI 点评")}
                         >
-                          <span>按勾选照片</span>
-                          <small>{selected.size > 0 ? `已勾选 ${selected.size} 张` : '未勾选'}</small>
+                          <span>{t("按勾选照片")}</span>
+                          <small>{selected.size > 0 ? t("已勾选 {0} 张", selected.size) : t("未勾选")}</small>
                         </button>
                       </div>
                     </>
@@ -1588,64 +1606,64 @@ export default function App() {
             {showAdvanced && (
               <div className="filter-bar filter-bar-advanced">
                 <div className="filter-group star-filter">
-                  <label className="field-label" style={{ margin: 0 }}>星级</label>
+                  <label className="field-label" style={{ margin: 0 }}>{t("星级")}</label>
                   <div className="star-chips">
                     {[0, 1, 2, 3, 4, 5].map((n) => (
                       <button
                         key={n}
                         className={`chip star-chip${filterStar === n ? ' is-on' : ''}`}
                         aria-pressed={filterStar === n}
-                        title={n === 0 ? '不限星级' : `${starText(n)}（${n === 1 ? 0 : (n - 1) * 20 + 1}–${n * 20} 分）`}
+                        title={n === 0 ? t("不限星级") : t("{0}（{1}–{2} 分）", starText(n), n === 1 ? 0 : (n - 1) * 20 + 1, n * 20)}
                         onClick={() => setFilterStar(n)}
-                      >{n === 0 ? '全部' : starText(n)}</button>
+                      >{n === 0 ? t("全部") : starText(n)}</button>
                     ))}
                   </div>
                 </div>
 
                 <div className="filter-group search-filter">
-                  <label className="field-label" style={{ margin: 0 }}>文件名</label>
+                  <label className="field-label" style={{ margin: 0 }}>{t("文件名")}</label>
                   <div className="search-box">
                     <span className="search-icon"><Icon name="search" size={15} /></span>
                     <input
                       className="path-input search-input" value={search}
-                      placeholder="输入文件名模糊搜索，如 DSC_9485"
+                      placeholder={t("输入文件名模糊搜索，如 DSC_9485")}
                       onChange={(e) => setSearch(e.target.value)}
-                      aria-label="按文件名搜索"
+                      aria-label={t("按文件名搜索")}
                     />
                     {search && (
-                      <button className="btn btn-sm btn-quiet" onClick={() => setSearch('')}>清除</button>
+                      <button className="btn btn-sm btn-quiet" onClick={() => setSearch('')}>{t("清除")}</button>
                     )}
                   </div>
                 </div>
 
                 <div className="filter-group">
-                  <label className="field-label" style={{ margin: 0 }}>拍摄日期</label>
+                  <label className="field-label" style={{ margin: 0 }}>{t("拍摄日期")}</label>
                   <input
                     className="path-input date-input" type="date" value={dateFrom}
                     onChange={(e) => setDateFrom(e.target.value)}
-                    aria-label="开始日期"
+                    aria-label={t("开始日期")}
                   />
-                  <span className="date-sep">至</span>
+                  <span className="date-sep">{t("至")}</span>
                   <input
                     className="path-input date-input" type="date" value={dateTo}
                     onChange={(e) => setDateTo(e.target.value)}
-                    aria-label="结束日期"
+                    aria-label={t("结束日期")}
                   />
                   {(dateFrom || dateTo) && (
                     <button className="btn btn-sm btn-quiet"
-                      onClick={() => { setDateFrom(''); setDateTo('') }}>清除</button>
+                      onClick={() => { setDateFrom(''); setDateTo('') }}>{t("清除")}</button>
                   )}
                 </div>
 
                 <div className="filter-group format-group">
-                  <label className="field-label" style={{ margin: 0 }}>格式</label>
+                  <label className="field-label" style={{ margin: 0 }}>{t("格式")}</label>
                   <div className="format-menu">
                     <button
                       className="btn btn-sm format-trigger"
                       onClick={() => setShowFormatMenu((v) => !v)}
                     >{formatFilter
                         ? formatFilter.split(',').map((f) => f.toUpperCase()).join(' / ')
-                        : '全部格式'}
+                        : t("全部格式")}
                       <Icon name="caret" size={13} /></button>
                     {showFormatMenu && (
                       <>
@@ -1665,12 +1683,12 @@ export default function App() {
                                     setFormatFilter(next.join(','))
                                   }}
                                 />
-                                <span>{f.label}</span>
+                                <span>{t(f.label)}</span>
                               </label>
                             )
                           })}
                           <button className="btn btn-sm btn-quiet format-clear"
-                            onClick={() => setFormatFilter('')}>全部格式</button>
+                            onClick={() => setFormatFilter('')}>{t("全部格式")}</button>
                         </div>
                       </>
                     )}
@@ -1682,12 +1700,12 @@ export default function App() {
             {photos.length === 0 ? (
               hasActiveFilter ? (
                 <div className="empty empty-filter">
-                  <div className="empty-title">当前筛选条件下没有照片</div>
-                  <div className="empty-sub">照片已经扫描完成，只是没有符合当前筛选条件的结果。可以清除筛选后再看。</div>
-                  <button className="btn btn-sm" onClick={clearAllFilters}>清除全部筛选</button>
+                  <div className="empty-title">{t("当前筛选条件下没有照片")}</div>
+                  <div className="empty-sub">{t("照片已经扫描完成，只是没有符合当前筛选条件的结果。可以清除筛选后再看。")}</div>
+                  <button className="btn btn-sm" onClick={clearAllFilters}>{t("清除全部筛选")}</button>
                 </div>
               ) : (
-                <div className="empty">尚无照片。请在第 01 步选择源目录并点击「开始扫描」。</div>
+                <div className="empty">{t("尚无照片。请在第 01 步选择源目录并点击「开始扫描」。")}</div>
               )
             ) : (
               <div className="photo-grid">
@@ -1697,12 +1715,12 @@ export default function App() {
                   const working = !!prog || singleReviewing ||
                     (job.running && job.stage === 'analyze' && job.detail === p.name)
                   const status = prog
-                    ? (prog.kind === 'review' ? 'AI 点评中…' : '评分中…')
-                    : singleReviewing ? 'AI 点评中…'
+                    ? (prog.kind === 'review' ? t("AI 点评中…") : t("评分中…"))
+                    : singleReviewing ? t("AI 点评中…")
                       : p.total != null || locallyDone.has(p.id)
-                        ? '已评分'
-                        : working ? '评分中…'
-                          : job.running && job.stage === 'scan' ? '发现中' : '待评分'
+                        ? t("已评分")
+                        : working ? t("评分中…")
+                          : job.running && job.stage === 'scan' ? t("发现中") : t("待评分")
                   const grouped = stack.length > 1
                   const isOpen = grouped && expandedStack === p.group_id
                   return (
@@ -1712,7 +1730,7 @@ export default function App() {
                     data-selected={selected.has(p.id)}
                     data-excluded={excluded.has(p.id)}
                     data-working={working || undefined}
-                    title="单击勾选 · Ctrl+单击加选 · Shift+单击选区间 · Ctrl+Shift+单击追加区间 · 双击全屏预览"
+                    title={t("单击勾选 · Ctrl+单击加选 · Shift+单击选区间 · Ctrl+Shift+单击追加区间 · 双击全屏预览")}
                     onClick={(e) => handleCardSelect(p.id, e)}
                     onDoubleClick={(e) => {
                       e.stopPropagation()
@@ -1730,7 +1748,7 @@ export default function App() {
                       {grouped && <span className="stack-layer stack-layer-1" />}
                       <img src={p.thumb_url} alt={p.name} loading="lazy" />
                       {prog && (
-                        <div className="thumb-progress" data-kind={prog.kind} aria-label={`${prog.kind === 'review' ? 'AI 点评' : '评分'}进度 ${prog.pct}%`}>
+                        <div className="thumb-progress" data-kind={prog.kind} aria-label={t("{0}进度 {1}%", prog.kind === 'review' ? 'AI 点评' : '评分', prog.pct)}>
                           <svg viewBox="0 0 52 52" aria-hidden="true">
                             <circle className="tp-track" cx="26" cy="26" r="20" />
                             <circle
@@ -1743,7 +1761,7 @@ export default function App() {
                         </div>
                       )}
                       {singleReviewing && !prog && (
-                        <div className="thumb-progress is-waiting" data-kind="review" aria-label="AI 点评中">
+                        <div className="thumb-progress is-waiting" data-kind="review" aria-label={t("AI 点评中")}>
                           <svg viewBox="0 0 52 52" aria-hidden="true">
                             <circle className="tp-track" cx="26" cy="26" r="20" />
                             <circle className="tp-spin" cx="26" cy="26" r="20" />
@@ -1753,17 +1771,17 @@ export default function App() {
                       )}
                       <button
                         className={`fav-btn${p.favorite ? ' is-fav' : ''}`}
-                        title={p.favorite ? '取消收藏' : '收藏'}
-                        aria-label={p.favorite ? '取消收藏' : '收藏'}
+                        title={p.favorite ? t("取消收藏") : t("收藏")}
+                        aria-label={p.favorite ? t("取消收藏") : t("收藏")}
                         onClick={(e) => { e.stopPropagation(); toggleFavorite(p) }}
                       ><Icon name={p.favorite ? 'heartFill' : 'heart'} size={16} /></button>
                       <span className="photo-check">{selected.has(p.id) && <Icon name="check" size={13} />}</span>
                       {grouped && (
                         <button
                           className={`stack-flag${isOpen ? ' is-open' : ''}`}
-                          title="展开相似组，选择导出哪一张"
+                          title={t("展开相似组，选择导出哪一张")}
                           onClick={(e) => { e.stopPropagation(); expandStack(p.group_id!) }}
-                        ><Icon name="stack" size={12} /> {stack.length} 张相似<Icon name="caret" size={12} className={isOpen ? 'flip' : ''} /></button>
+                        ><Icon name="stack" size={12} /> {stack.length} {t('张相似')}<Icon name="caret" size={12} className={isOpen ? 'flip' : ''} /></button>
                       )}
                       {/* 底部遮罩：状态与分数收敛到同一层，避免四角元素互相打架 */}
                       <span className="photo-scrim" />
@@ -1785,11 +1803,11 @@ export default function App() {
                       <div className="photo-name" title={p.rel_path}>{p.name}</div>
                       <div className="photo-sub">
                         {p.source_missing && (
-                          <span className="badge badge-warn" title="原图已被移动或删除，详情大图会显示缓存缩略图">原图缺失</span>
+                          <span className="badge badge-warn" title={t("原图已被移动或删除，详情大图会显示缓存缩略图")}>{t("原图缺失")}</span>
                         )}
                         {p.category && (
                           <span className="badge badge-accent">
-                            {cfg?.categories[p.category] || p.category}
+                            {tl(cfg?.categories[p.category] || p.category)}
                           </span>
                         )}
                         {p.width && <span>{p.width}×{p.height}</span>}
@@ -1798,15 +1816,15 @@ export default function App() {
                     {isOpen && (
                       <div className="stack-tray" onClick={(e) => e.stopPropagation()}>
                         <div className="stack-tray-head">
-                          相似组 · {stack.length} 张（点击缩略图可置顶）
-                          <button className="icon-btn" onClick={() => setExpandedStack(null)} aria-label="收起相似组"><Icon name="close" size={14} /></button>
+                          {t('相似组')} · {stack.length} {t('张')}（{t('点击缩略图可置顶')}）
+                          <button className="icon-btn" onClick={() => setExpandedStack(null)} aria-label={t("收起相似组")}><Icon name="close" size={14} /></button>
                         </div>
                         <div className="stack-tray-items">
                           {(stackMembers[p.group_id!] || stack).map((m) => (
                             <button
                               key={m.id}
                               className={`stack-item${selected.has(m.id) ? ' is-picked' : ''}${m.id === p.id ? ' is-top' : ''}`}
-                              title={`${m.name} · ${m.total != null ? Math.round(m.total) : '—'} 分${m.id === p.id ? '（当前顶部）' : ''}`}
+                              title={t("{0} · {1} 分{2}", m.name, m.total != null ? Math.round(m.total) : '—', m.id === p.id ? t('（当前顶部）') : '')}
                               onClick={() => chooseStackMember(p.group_id!, m)}
                               onContextMenu={(e) => {
                                 e.preventDefault(); e.stopPropagation()
@@ -1819,7 +1837,7 @@ export default function App() {
                             </button>
                           ))}
                         </div>
-                        <div className="stack-tray-foot">点击某张：置顶为该组代表并作为导出候选</div>
+                        <div className="stack-tray-foot">{t("点击某张：置顶为该组代表并作为导出候选")}</div>
                       </div>
                     )}
                   </article>
@@ -1830,7 +1848,7 @@ export default function App() {
             {photos.length > 0 && photos.length < photoTotal && (
               <div className="load-more-row">
                 <button className="btn" onClick={loadMore}>
-                  加载更多（已显示 {photos.length} / {photoTotal}）
+                  {t('加载更多')}（{t('已显示')} {photos.length} / {photoTotal}）
                 </button>
               </div>
             )}
@@ -1840,45 +1858,45 @@ export default function App() {
           <section className="section" id="export">
             <div className="sec-head">
               <span className="sec-kicker">04</span>
-              <h2 className="sec-title">筛选导出</h2>
-              <span className="sec-note">先 dry-run 预览，再执行</span>
+              <h2 className="sec-title">{t("筛选导出")}</h2>
+              <span className="sec-note">{t("先 dry-run 预览，再执行")}</span>
             </div>
 
             {/* 导出卡片：输出方式 + 选取范围 + 目标目录 + 预览 */}
             <div className="export-card">
               <div className="export-card-row">
                 <div className="export-field">
-                  <span className="field-label">输出方式</span>
+                  <span className="field-label">{t("输出方式")}</span>
                   <div className="segment">
                     <button
                       aria-pressed={cfg?.copy_mode === 'copy'}
                       onClick={() => setCfg((c) => c ? { ...c, copy_mode: 'copy' } : c)}
-                    >复制</button>
+                    >{t("复制")}</button>
                     <button
                       aria-pressed={cfg?.copy_mode === 'move'}
                       onClick={() => setCfg((c) => c ? { ...c, copy_mode: 'move' } : c)}
-                    >移动</button>
+                    >{t("移动")}</button>
                   </div>
                 </div>
                   <div className="export-field">
-                    <span className="field-label">选取范围</span>
+                    <span className="field-label">{t("选取范围")}</span>
                     <div className="export-mode">
                       <button
                         className="chip" aria-pressed={exportMode === 'filter'}
                         onClick={() => setExportMode('filter')}
-                      >按筛选条件</button>
+                      >{t("按筛选条件")}</button>
                       <button
                         className="chip" aria-pressed={exportMode === 'selected'}
                         disabled={selected.size === 0}
                         onClick={() => setExportMode('selected')}
-                      >按勾选照片 ({selected.size})</button>
+                      >{t('按勾选照片')} ({selected.size})</button>
                     </div>
                   </div>
                 </div>
 
               <div className="export-card-row">
                 <div className="export-field">
-                  <span className="field-label">目标目录</span>
+                  <span className="field-label">{t("目标目录")}</span>
                   <div className="target-row">
                     <input
                       id="dst-export" className="path-input" value={effectiveTarget}
@@ -1887,8 +1905,8 @@ export default function App() {
                     <button className="btn btn-sm" onClick={async () => {
                       const p = await pickFolder()
                       if (p) setCfg((c) => c ? { ...c, target_dir: p } : c)
-                      else notify('未能打开目录选择窗口', 'error')
-                    }}>浏览</button>
+                      else notify(t("未能打开目录选择窗口"), 'error')
+                    }}>{t("浏览")}</button>
                   </div>
                 </div>
               </div>
@@ -1901,83 +1919,78 @@ export default function App() {
                     checked={preserveStructure}
                     onChange={(e) => setPreserveStructure(e.target.checked)}
                   />
-                  <span>保留源目录层级 <em>如 P0/DSC_1111.JPG；不勾选则所有照片平铺在目标目录</em></span>
+                  <span>{t("保留源目录层级")}<em>{t("如 P0/DSC_1111.JPG；不勾选则所有照片平铺在目标目录")}</em></span>
                 </label>
               </div>
 
               {/* RAW 底片：照片与底片一起导出，但分别落到不同目录 */}
               <div className="export-card-row raw-export-row">
                 <div className="export-field" style={{ flex: 1 }}>
-                  <span className="field-label">RAW 底片来源目录（可选）</span>
+                  <span className="field-label">{t("RAW 底片来源目录（可选）")}</span>
                   <div className="target-row">
                     <input
                       className="path-input" value={rawSourceDir}
-                      placeholder="默认与扫描路径一致 —— 按主文件名匹配，如 DSC_0001.JPG → DSC_0001.NEF"
+                      placeholder={t("默认与扫描路径一致 —— 按主文件名匹配，如 DSC_0001.JPG → DSC_0001.NEF")}
                       onChange={(e) => { rawSourceTouched.current = true; setRawSourceDir(e.target.value) }}
                     />
                     <button className="btn btn-sm" onClick={async () => {
                       const p = await pickFolder()
                       if (p) { rawSourceTouched.current = true; setRawSourceDir(p) }
-                      else notify('未能打开目录选择窗口', 'error')
-                    }}>浏览</button>
+                      else notify(t("未能打开目录选择窗口"), 'error')
+                    }}>{t("浏览")}</button>
                     {rawSourceDir && (
-                      <button className="btn btn-sm btn-quiet" onClick={() => { rawSourceTouched.current = true; setRawSourceDir('') }}>清除</button>
+                      <button className="btn btn-sm btn-quiet" onClick={() => { rawSourceTouched.current = true; setRawSourceDir('') }}>{t("清除")}</button>
                     )}
                   </div>
                 </div>
                 <div className="export-field" style={{ flex: 1 }}>
-                  <span className="field-label">底片目标目录</span>
+                  <span className="field-label">{t("底片目标目录")}</span>
                   <div className="target-row">
                     <input
                       className="path-input" value={rawTargetDir}
-                      placeholder={`留空则导出到照片目录的 RAW 子目录（${effectiveTarget || '未设置'}\\RAW）`}
+                      placeholder={t("留空则导出到照片目录的 RAW 子目录（{0}\\RAW）", effectiveTarget || '未设置')}
                       onChange={(e) => setRawTargetDir(e.target.value)}
                       disabled={!rawSourceDir}
                     />
                     <button className="btn btn-sm" disabled={!rawSourceDir} onClick={async () => {
                       const p = await pickFolder()
                       if (p) setRawTargetDir(p)
-                      else notify('未能打开目录选择窗口', 'error')
-                    }}>浏览</button>
+                      else notify(t("未能打开目录选择窗口"), 'error')
+                    }}>{t("浏览")}</button>
                     {rawTargetDir && (
-                      <button className="btn btn-sm btn-quiet" onClick={() => setRawTargetDir('')}>清除</button>
+                      <button className="btn btn-sm btn-quiet" onClick={() => setRawTargetDir('')}>{t("清除")}</button>
                     )}
                   </div>
                 </div>
               </div>
-              <div className="export-hint" style={{ marginTop: -8, marginBottom: 14 }}>
-                设置来源目录后，<b>照片与同名 RAW 底片会在同一次导出中一起生成</b>，但分别进入照片目标目录与底片目标目录；底片始终复制（不会移入回收站）。勾选 XMP 后底片也会写 sidecar，按 Lightroom 约定命名为<b>同名 .xmp</b>（如 DSC_0001.NEF → DSC_0001.xmp），拖进 LR 即可看到星级/关键词/点评。
-              </div>
+              <div className="export-hint" style={{ marginTop: -8, marginBottom: 14 }}>{t("设置来源目录后，")}<b>{t("照片与同名 RAW 底片会在同一次导出中一起生成")}</b>{t("，但分别进入照片目标目录与底片目标目录；底片始终复制（不会移入回收站）。勾选 XMP 后底片也会写 sidecar，按 Lightroom 约定命名为")}<b>{t("同名 .xmp")}</b>{t("（如 DSC_0001.NEF → DSC_0001.xmp），拖进 LR 即可看到星级/关键词/点评。")}</div>
 
               {/* 附带文件：XMP sidecar 与 report 由用户勾选 */}
               <div className="export-card-row export-options-row">
                 <label className="check-opt">
                   <input type="checkbox" checked={writeSidecar} onChange={(e) => setWriteSidecar(e.target.checked)} />
-                  <span>导出 XMP 描述文件 <em>每张照片的评分/点评 sidecar</em></span>
+                  <span>{t("导出 XMP 描述文件")}<em>{t("每张照片的评分/点评 sidecar")}</em></span>
                 </label>
                 <label className="check-opt">
                   <input type="checkbox" checked={writeReports} onChange={(e) => setWriteReports(e.target.checked)} />
-                  <span>导出 report 报告 <em>report.csv / report.json</em></span>
+                  <span>{t("导出 report 报告")}<em>report.csv / report.json</em></span>
                 </label>
               </div>
 
               {cfg?.copy_mode === 'move' && (
                 <div className="warn-strip" style={{ margin: '0 0 14px' }}>
                   <span className="warn-icon"><Icon name="warning" size={16} /></span>
-                  <div><b>移动模式不可逆。</b>原图在复制校验通过后被移入 Windows 回收站，
-                  可从回收站还原，但清空回收站后无法恢复。建议先用复制模式筛选。</div>
+                  <div><b>{t("移动模式不可逆。")}</b>{t("原图在复制校验通过后被移入 Windows 回收站，\n                  可从回收站还原，但清空回收站后无法恢复。建议先用复制模式筛选。")}</div>
                 </div>
               )}
 
               <div className="export-card-foot">
                 <p className="hint" style={{ margin: 0, flex: 1 }}>
                   {exportMode === 'filter'
-                    ? `导出${scopeLabel}列表中符合当前筛选条件的照片${filterDesc ? `（${filterDesc}）` : ''}；与列表所见一致，连拍组只导出组内最优的一张。`
-                    : `只导出已勾选的 ${selected.size} 张（不受筛选条件与连拍组去重限制，人工排除的除外）。`}
+                    ? t('导出{0}列表中符合当前筛选条件的照片{1}；与列表所见一致，连拍组只导出组内最优的一张。', scopeLabel, filterDesc ? t('（{0}）', filterDesc) : '')
+                    : t("只导出已勾选的 {0} 张（不受筛选条件与连拍组去重限制，人工排除的除外）。", selected.size)}
                 </p>
-                <button className="btn btn-primary" onClick={openExport}>
-                  预览导出清单
-                </button>
+                <button className="btn btn-primary" onClick={openExport}>{t("预览导出清单")}</button>
               </div>
             </div>
           </section>
@@ -1986,53 +1999,53 @@ export default function App() {
           <section className="section" id="delete">
             <div className="sec-head">
               <span className="sec-kicker danger">05</span>
-              <h2 className="sec-title">物理删除</h2>
-              <span className="sec-note">不可逆 · 不进回收站</span>
+              <h2 className="sec-title">{t("物理删除")}</h2>
+              <span className="sec-note">{t("不可逆 · 不进回收站")}</span>
             </div>
             <div className="export-card delete-card">
               <div className="warn-strip" style={{ margin: 0 }}>
                 <span className="warn-icon"><Icon name="warning" size={16} /></span>
-                <div><b>此操作永久删除磁盘文件，不进回收站，无法恢复。</b>范围与导出一致：按当前筛选条件或按勾选照片。请务必先「预览删除清单」核对。</div>
+                <div><b>{t("此操作永久删除磁盘文件，不进回收站，无法恢复。")}</b>{t("范围与导出一致：按当前筛选条件或按勾选照片。请务必先「预览删除清单」核对。")}</div>
               </div>
               <div className="export-card-row">
                 <div className="export-field">
-                  <span className="field-label">删除范围（同上）</span>
+                  <span className="field-label">{t("删除范围（同上）")}</span>
                   <div className="export-mode">
                     <button
                       className="chip" aria-pressed={exportMode === 'filter'}
                       onClick={() => setExportMode('filter')}
-                    >按筛选条件</button>
+                    >{t("按筛选条件")}</button>
                     <button
                       className="chip" aria-pressed={exportMode === 'selected'}
                       disabled={selected.size === 0}
                       onClick={() => setExportMode('selected')}
-                    >按勾选照片 ({selected.size})</button>
+                    >{t('按勾选照片')} ({selected.size})</button>
                   </div>
                 </div>
                 <div className="export-field">
                   <label className="check-opt">
                     <input type="checkbox" checked={deleteRaw} onChange={(e) => setDeleteRaw(e.target.checked)} />
-                    <span>同时删除 RAW 底片 <em>按主文件名在下方目录匹配</em></span>
+                    <span>{t("同时删除 RAW 底片")}<em>{t("按主文件名在下方目录匹配")}</em></span>
                   </label>
                 </div>
               </div>
               {deleteRaw && (
                 <div className="export-card-row">
                   <div className="export-field" style={{ flex: 1 }}>
-                    <span className="field-label">RAW 底片目录（必填）</span>
+                    <span className="field-label">{t("RAW 底片目录（必填）")}</span>
                     <div className="target-row">
                       <input
                         className="path-input" value={deleteRawDir}
-                        placeholder="默认与扫描路径一致 —— 只删除此目录内与主文件名匹配的底片"
+                        placeholder={t("默认与扫描路径一致 —— 只删除此目录内与主文件名匹配的底片")}
                         onChange={(e) => { deleteRawDirTouched.current = true; setDeleteRawDir(e.target.value) }}
                       />
                       <button className="btn btn-sm" onClick={async () => {
                         const p = await pickFolder()
                         if (p) { deleteRawDirTouched.current = true; setDeleteRawDir(p) }
-                        else notify('未能打开目录选择窗口', 'error')
-                      }}>浏览</button>
+                        else notify(t("未能打开目录选择窗口"), 'error')
+                      }}>{t("浏览")}</button>
                       {deleteRawDir && (
-                        <button className="btn btn-sm btn-quiet" onClick={() => { deleteRawDirTouched.current = true; setDeleteRawDir('') }}>清除</button>
+                        <button className="btn btn-sm btn-quiet" onClick={() => { deleteRawDirTouched.current = true; setDeleteRawDir('') }}>{t("清除")}</button>
                       )}
                     </div>
                   </div>
@@ -2041,13 +2054,11 @@ export default function App() {
               <div className="export-card-foot">
                 <p className="hint" style={{ margin: 0, flex: 1 }}>
                   {exportMode === 'filter'
-                    ? `将删除${scopeLabel}列表中符合当前筛选条件的照片${filterDesc ? `（${filterDesc}）` : ''}。`
-                    : `将删除已勾选的 ${selected.size} 张照片。`}
-                  {deleteRaw ? ' 底片仅在填了目录且按文件名匹配到时一并删除。' : ''}
+                    ? t('将删除{0}列表中符合当前筛选条件的照片{1}。', scopeLabel, filterDesc ? t('（{0}）', filterDesc) : '')
+                    : t("将删除已勾选的 {0} 张照片。", selected.size)}
+                  {deleteRaw ? t(" 底片仅在填了目录且按文件名匹配到时一并删除。") : ''}
                 </p>
-                <button className="btn btn-danger" onClick={openDelete} disabled={busy}>
-                  预览删除清单
-                </button>
+                <button className="btn btn-danger" onClick={openDelete} disabled={busy}>{t("预览删除清单")}</button>
               </div>
             </div>
           </section>
@@ -2056,9 +2067,7 @@ export default function App() {
         {/* ============ inspector ============ */}
         <aside className="inspector" ref={inspectorRef}>
           {!detail ? (
-            <div className="empty">
-              选中左侧任意照片<br />查看四维明细、扣分原因与后期建议
-            </div>
+            <div className="empty">{t("选中左侧任意照片")}<br />{t("查看四维明细、扣分原因与后期建议")}</div>
           ) : (
             <>
               <div className="insp-preview" data-fallback={previewFallback || undefined}>
@@ -2070,15 +2079,14 @@ export default function App() {
                 />
                 {previewFallback && (
                   <div className="preview-fallback">
-                    <Icon name="warning" size={13} /> 原图缺失或无法解码，当前显示缓存缩略图
-                    <button className="btn btn-sm" onClick={() => setPreviewFallback(false)}>重试原图</button>
+                    <Icon name="warning" size={13} />{t("原图缺失或无法解码，当前显示缓存缩略图")}<button className="btn btn-sm" onClick={() => setPreviewFallback(false)}>{t("重试原图")}</button>
                   </div>
                 )}
               </div>
               <div className="insp-head">
                 <div className="insp-title">
                   {detail.rel_path.split(/[\\/]/).pop()}
-                  <span className="insp-id" title="记录 ID：同名文件可能来自不同目录，是不同照片">#{detail.id}</span>
+                  <span className="insp-id" title={t("记录 ID：同名文件可能来自不同目录，是不同照片")}>#{detail.id}</span>
                 </div>
                 <div className="insp-sub" title={detail.rel_path}>
                   <span className="insp-relpath">{detail.rel_path}</span> · {detail.width}×{detail.height} · {detail.format?.toUpperCase()}
@@ -2086,17 +2094,17 @@ export default function App() {
                   {detail.exif.focal_length ? ` · ${detail.exif.focal_length}mm` : ''}
                 </div>
                 <div className="insp-actions">
-                  <button className="btn btn-sm" onClick={() => setShowInfo(true)}>详细信息</button>
-                  <button className="btn btn-sm" onClick={() => { setLightboxId(detail.id); resetView() }}>全屏预览</button>
+                  <button className="btn btn-sm" onClick={() => setShowInfo(true)}>{t("详细信息")}</button>
+                  <button className="btn btn-sm" onClick={() => { setLightboxId(detail.id); resetView() }}>{t("全屏预览")}</button>
                   <button
                     className="btn btn-sm btn-primary"
                     disabled={busy || reviewing?.photoId === detail.id}
                     onClick={() => cfg?.llm_has_key ? reviewOne(detail.id) : setShowLlm(true)}
-                    title={cfg?.llm_has_key ? '用大模型点评并按当前权重更新四维评分与总分' : '未配置 Key，点击前往设置'}
+                    title={cfg?.llm_has_key ? t("用大模型点评并按当前权重更新四维评分与总分") : t("未配置 Key，点击前往设置")}
                   >
                     {reviewing?.photoId === detail.id
-                      ? `点评中 ${thumbProgress[detail.id]?.pct ?? 0}%`
-                      : detail.llm_review ? '重新 AI 点评' : 'AI 点评'}
+                      ? t("点评中 {0}%", thumbProgress[detail.id]?.pct ?? 0)
+                      : detail.llm_review ? t("重新 AI 点评") : t("AI 点评")}
                   </button>
                 </div>
               </div>
@@ -2110,37 +2118,34 @@ export default function App() {
                   <div className="review-txt">
                     <span className="review-stage">
                       {job.stage === 'llm'
-                        ? (elapsed < 3 ? '正在上传图片…' : '模型正在分析这张照片…')
-                        : '准备中…'}
+                        ? (elapsed < 3 ? t("正在上传图片…") : t("模型正在分析这张照片…"))
+                        : t("准备中…")}
                     </span>
                     <span className="review-pct">{pct}%</span>
-                    <span className="review-elapsed">已等待 {elapsed}s</span>
+                    <span className="review-elapsed">{t('已等待')} {elapsed}s</span>
                   </div>
-                  <div className="review-note">
-                    大模型单张通常需要 10~50 秒，期间可继续浏览其它照片。
-                  </div>
+                  <div className="review-note">{t("大模型单张通常需要 10~50 秒，期间可继续浏览其它照片。")}</div>
                 </div>
                 )
               })()}
 
               <div className="insp-section">
-                <div className="insp-label">总分</div>
+                <div className="insp-label">{t("总分")}</div>
                 <div className="total-score">
                   <ScoreRing score={detail.total} />
                   <div className="total-side">
                     <span className="total-stars" data-star={scoreToStar(detail.total)}>
                       {detail.total != null ? starText(scoreToStar(detail.total)) : '☆☆☆☆☆'}
                     </span>
-                    <span className="total-den">满分 100</span>
+                    <span className="total-den">{t("满分 100")}</span>
                     <span className="total-badges">
                       {detail.score_source === 'llm_blend' && (
-                        <span className="badge badge-accent" title="总分与四维已按大模型/本地权重融合">
-                          <Icon name="sparkle" size={11} /> AI 参与评分
-                        </span>
+                        <span className="badge badge-accent" title={t("总分与四维已按大模型/本地权重融合")}>
+                          <Icon name="sparkle" size={11} />{t("AI 参与评分")}</span>
                       )}
                       {detail.category && (
                         <span className="badge badge-accent">
-                          {cfg?.categories[detail.category] || detail.category}
+                          {tl(cfg?.categories[detail.category] || detail.category)}
                         </span>
                       )}
                     </span>
@@ -2149,16 +2154,16 @@ export default function App() {
               </div>
 
               <div className="insp-section">
-                <div className="insp-label">四维明细 <span className="insp-label-note">低于 50 标橙 · 75 以上标绿</span></div>
+                <div className="insp-label">{t("四维明细")}<span className="insp-label-note">{t("低于 50 标橙 · 75 以上标绿")}</span></div>
                 {DIM_KEYS.every((k) => detail.dims[k] == null) ? (
-                  <div className="dims-empty">该照片由旧版评分生成，未保存四维明细。点击「重新评分」即可补全。</div>
+                  <div className="dims-empty">{t("该照片由旧版评分生成，未保存四维明细。点击「重新评分」即可补全。")}</div>
                 ) : (
                 <div className="dims">
                   {DIM_KEYS.map((k) => {
                     const v = detail.dims[k] ?? 0
                     return (
                       <div className="dim-row" key={k} data-tier={dimTier(v)}>
-                        <span className="dim-name">{cfg?.dimensions[k] || k}</span>
+                        <span className="dim-name">{tl(cfg?.dimensions[k] || k)}</span>
                         <span className="dim-bar"><i style={{ width: `${Math.round(v * 100)}%` }} /></span>
                         <span className="dim-val">{Math.round(v * 100)}</span>
                       </div>
@@ -2170,7 +2175,7 @@ export default function App() {
                   <div className="weights" style={{ marginTop: 16, gridTemplateColumns: 'repeat(2,1fr)', gap: 12 }}>
                     {DIM_KEYS.map((k) => (
                       <div key={k}>
-                        <div style={{ fontSize: 11, color: 'var(--text-3)' }}>{cfg?.dimensions[k]}</div>
+                        <div style={{ fontSize: 11, color: 'var(--text-3)' }}>{tl(cfg?.dimensions[k] || k)}</div>
                         <div className="weight-val" style={{ fontSize: 18 }}>
                           {Math.round((currentTemplate.weights[k] || 0) * 100)}<small>%</small>
                         </div>
@@ -2182,20 +2187,22 @@ export default function App() {
 
               {detail.reasons.length > 0 && (
                 <div className="insp-section">
-                  <div className="insp-label">扣分原因</div>
+                  <div className="insp-label">{t("扣分原因")}</div>
                   <ul className="reasons">
-                    {detail.reasons.map((r, i) => <li key={i}>{r}</li>)}
+                    {detail.reasons.map((r, i) => <li key={i}>{tl(r)}</li>)}
                   </ul>
                 </div>
               )}
 
               {detail.llm_review && (
                 <div className="insp-section">
-                  <div className="insp-label">AI 点评</div>
-                  <div className="comment">{detail.llm_review.comment}</div>
+                  <div className="insp-label">{t("AI 点评")}</div>
+                  <div className="comment">{pickText(detail.llm_review.comment, detail.llm_review.comment_en)}</div>
                   {detail.llm_review.issues && detail.llm_review.issues.length > 0 && (
                     <ul className="reasons" style={{ marginTop: 10 }}>
-                      {detail.llm_review.issues.map((r, i) => <li key={i}>{r}</li>)}
+                      {detail.llm_review.issues.map((r, i) => (
+                        <li key={i}>{pickText(r, detail.llm_review?.issues_en?.[i])}</li>
+                      ))}
                     </ul>
                   )}
                   <div className="insp-sub" style={{ marginTop: 10 }}>
@@ -2205,22 +2212,22 @@ export default function App() {
               )}
 
               <div className="insp-section">
-                <div className="insp-label">后期建议</div>
+                <div className="insp-label">{t("后期建议")}</div>
                 {detail.suggestions.length === 0 && !detail.llm_review ? (
-                  <div style={{ fontSize: 12, color: 'var(--text-3)' }}>暂无建议</div>
+                  <div style={{ fontSize: 12, color: 'var(--text-3)' }}>{t("暂无建议")}</div>
                 ) : (
                   <div className="suggest">
                     {(detail.llm_review?.post_process || []).map((s, i) => (
                       <div className="suggest-item" key={`llm-${i}`}>
-                        <div className="suggest-param">{s.tool} · {s.param}</div>
-                        <div className="suggest-value">{s.value}</div>
+                        <div className="suggest-param">{s.tool} · {pickText(s.param, s.param_en)}</div>
+                        <div className="suggest-value">{pickText(s.value, s.value_en)}</div>
                       </div>
                     ))}
                     {detail.suggestions.map((s, i) => (
                       <div className="suggest-item" key={`local-${i}`}>
-                        <div className="suggest-param">本地规则 · {s.param}</div>
-                        <div className="suggest-value">{s.value}</div>
-                        <div className="suggest-reason">{s.reason}</div>
+                        <div className="suggest-param">{t('本地规则')} · {tl(s.param)}</div>
+                        <div className="suggest-value">{tl(s.value)}</div>
+                        <div className="suggest-reason">{tl(s.reason)}</div>
                       </div>
                     ))}
                   </div>
@@ -2228,7 +2235,7 @@ export default function App() {
               </div>
 
               <div className="insp-section">
-                <div className="insp-label">人工覆写</div>
+                <div className="insp-label">{t("人工覆写")}</div>
                 <div className="override-row">
                   <select
                     className="select" value={detail.decision || 'unset'}
@@ -2237,9 +2244,9 @@ export default function App() {
                       reloadDetail()
                     }}
                   >
-                    <option value="unset">未指定</option>
-                    <option value="keep">强制保留</option>
-                    <option value="exclude">强制排除</option>
+                    <option value="unset">{t("未指定")}</option>
+                    <option value="keep">{t("强制保留")}</option>
+                    <option value="exclude">{t("强制排除")}</option>
                   </select>
                   <select
                     className="select" value={detail.category || ''}
@@ -2251,21 +2258,21 @@ export default function App() {
                       reloadDetail()
                     }}
                   >
-                    <option value="">保持原判类别</option>
+                    <option value="">{t("保持原判类别")}</option>
                     {Object.entries(cfg?.categories || {}).map(([k, v]) => (
-                      <option key={k} value={k}>{v}</option>
+                      <option key={k} value={k}>{tl(v)}</option>
                     ))}
                   </select>
                 </div>
                 <div className="override-row star-override" style={{ marginTop: 8 }}>
-                  <span className="insp-sub">星级</span>
-                  <span className="star-picker" role="group" aria-label="覆写星级">
+                  <span className="insp-sub">{t("星级")}</span>
+                  <span className="star-picker" role="group" aria-label={t("覆写星级")}>
                     {[1, 2, 3, 4, 5].map((n) => (
                       <button
                         key={n}
                         className={`star-pick-btn${n <= scoreToStar(detail.total) ? ' is-on' : ''}`}
-                        title={`覆写为 ${n} 星（${starToScore(n)} 分）`}
-                        aria-label={`${n} 星`}
+                        title={t("覆写为 {0} 星（{1} 分）", n, starToScore(n))}
+                        aria-label={t("{0} 星", n)}
                         onClick={async () => {
                           try {
                             const v = starToScore(n)
@@ -2273,7 +2280,7 @@ export default function App() {
                               photo_id: detail.id, decision: detail.decision || 'unset',
                               category: detail.category || undefined, total_score: v,
                             })
-                            notify(`已覆写为 ${n} 星（${v} 分）`)
+                            notify(t("已覆写为 {0} 星（{1} 分）", n, v))
                             reloadDetail()
                           } catch (e) { notify(String(e), 'error') }
                         }}
@@ -2282,35 +2289,35 @@ export default function App() {
                   </span>
                   <span className="insp-sub" style={{ flex: 1 }}>
                     {detail.total != null
-                      ? `当前 ${scoreToStar(detail.total)} 星（${Math.round(detail.total)} 分）`
-                      : '未评分'}
+                      ? t("当前 {0} 星（{1} 分）", scoreToStar(detail.total), Math.round(detail.total))
+                      : t("未评分")}
                   </span>
                 </div>
                 <div className="override-row" style={{ marginTop: 8 }}>
                   <input
                     className="path-input" type="number" min={0} max={100}
                     style={{ width: 100 }} value={scoreOverride}
-                    placeholder="总分"
+                    placeholder={t("总分")}
                     onChange={(e) => setScoreOverride(e.target.value)}
                   />
-                  <span className="insp-sub" style={{ flex: 1 }}>0–100 分，覆写后排序/导出按此分数</span>
+                  <span className="insp-sub" style={{ flex: 1 }}>{t("0–100 分，覆写后排序/导出按此分数")}</span>
                   <button
                     className="btn btn-sm btn-primary" disabled={!scoreOverride}
                     onClick={async () => {
                       const v = Number(scoreOverride)
                       if (!Number.isFinite(v) || v < 0 || v > 100) {
-                        notify('分数需在 0–100 之间', 'error'); return
+                        notify(t("分数需在 0–100 之间"), 'error'); return
                       }
                       try {
                         await api.setOverride({
                           photo_id: detail.id, decision: detail.decision || 'unset',
                           category: detail.category || undefined, total_score: v,
                         })
-                        notify(`总分已覆写为 ${v}`)
+                        notify(t("总分已覆写为 {0}", v))
                         reloadDetail()
                       } catch (e) { notify(String(e), 'error') }
                     }}
-                  >覆写分数</button>
+                  >{t("覆写分数")}</button>
                   {detail.total != null && (
                     <button className="btn btn-sm btn-quiet"
                       onClick={async () => {
@@ -2321,11 +2328,11 @@ export default function App() {
                             photo_id: detail.id, decision: detail.decision || 'unset',
                             category: detail.category || undefined,
                           })
-                          notify('已清除分数覆写记录，重新扫描可恢复算法分')
+                          notify(t("已清除分数覆写记录，重新扫描可恢复算法分"))
                           reloadDetail()
                         } catch (e) { notify(String(e), 'error') }
                       }}
-                    >清除</button>
+                    >{t("清除")}</button>
                   )}
                 </div>
               </div>
@@ -2336,18 +2343,18 @@ export default function App() {
 
       {/* ============ status bar ============ */}
       <footer className="statusbar">
-        <div className="status-item">照片 <b>{status?.db.photos ?? 0}</b></div>
+        <div className="status-item">{t("照片")}<b>{status?.db.photos ?? 0}</b></div>
         <div className="status-sep" />
-        <div className="status-item">已评分 <b>{status?.db.scored ?? 0}</b></div>
+        <div className="status-item">{t("已评分")}<b>{status?.db.scored ?? 0}</b></div>
         <div className="status-sep" />
-        <div className="status-item">已分类 <b>{status?.db.classified ?? 0}</b></div>
+        <div className="status-item">{t("已分类")}<b>{status?.db.classified ?? 0}</b></div>
         <div className="status-sep" />
-        <div className="status-item">相似组 <b>{status?.db.groups ?? 0}</b></div>
+        <div className="status-item">{t("相似组")}<b>{status?.db.groups ?? 0}</b></div>
         <div className="status-sep" />
-        <div className="status-item">已点评 <b>{status?.db.llm_reviews ?? 0}</b></div>
+        <div className="status-item">{t("已点评")}<b>{status?.db.llm_reviews ?? 0}</b></div>
         <div className="status-right">
-          <div className="status-item">已选 <b>{selected.size}</b></div>
-          <div className="status-item">排除 <b>{excluded.size}</b></div>
+          <div className="status-item">{t("已选")}<b>{selected.size}</b></div>
+          <div className="status-item">{t("排除")}<b>{excluded.size}</b></div>
         </div>
       </footer>
 
@@ -2356,47 +2363,46 @@ export default function App() {
         <div className="modal-backdrop" onClick={() => setShowExport(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
-              <span className="modal-title">导出清单预览</span>
-              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowExport(false)} aria-label="关闭"><Icon name="close" size={15} /></button>
+              <span className="modal-title">{t("导出清单预览")}</span>
+              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowExport(false)} aria-label={t("关闭")}><Icon name="close" size={15} /></button>
             </div>
             <div className="modal-body">
-              <p className="hint">
-                目标 <strong>{plan.target_dir}</strong> · 方式 <strong>{plan.mode === 'move' ? '移动（原图入回收站）' : '复制'}</strong>
-                {' '}· 共 <strong>{plan.count}</strong> 张 · {plan.total_size_mb} MB
-                {' '}· 目录结构 <strong>{preserveStructure ? '保留源目录层级' : '平铺（直接落在目标目录）'}</strong>
-                {plan.raw_count > 0 && <> · 底片 <strong>{plan.raw_count}</strong> 张 → <strong>{plan.raw_target_dir}</strong>（与照片分开）</>}
-                {' '}· XMP {writeSidecar ? '导出' : '不导出'}{plan.raw_count > 0 && writeSidecar ? '（照片 + 底片）' : ''} · 报告 {writeReports ? '导出' : '不导出'}
+              <p className="hint">{t("目标")}<strong>{plan.target_dir}</strong>{t("· 方式")}<strong>{plan.mode === 'move' ? t("移动（原图入回收站）") : t("复制")}</strong>
+                {' '}· {t('共')} <strong>{plan.count}</strong> {t('张')} · {plan.total_size_mb} MB
+                {' '}· {t('目录结构')} <strong>{preserveStructure ? t("保留源目录层级") : t("平铺（直接落在目标目录）")}</strong>
+                {plan.raw_count > 0 && <>{t("· 底片")}<strong>{plan.raw_count}</strong>{t("张 →")}<strong>{plan.raw_target_dir}</strong>{t("（与照片分开）")}</>}
+                {' '}· XMP {writeSidecar ? t("导出") : t("不导出")}{plan.raw_count > 0 && writeSidecar ? t("（照片 + 底片）") : ''} · {t('报告')} {writeReports ? t("导出") : t("不导出")}
               </p>
               {rawSourceDir && plan.raw_missing.length > 0 && (
                 <div className="warn-strip" style={{ marginTop: 0, marginBottom: 12 }}>
                   <span className="warn-icon"><Icon name="warning" size={16} /></span>
-                  <div><b>{plan.raw_missing.length} 张照片未找到同名底片</b>（不影响照片导出）。</div>
+                  <div><b>{plan.raw_missing.length} {t('张照片未找到同名底片')}</b>{t("（不影响照片导出）。")}</div>
                 </div>
               )}
               {plan.conflicts.length > 0 && (
                 <div className="warn-strip" style={{ marginTop: 0, marginBottom: 16 }}>
                   <span className="warn-icon"><Icon name="warning" size={16} /></span>
-                  <div><b>{plan.conflicts.length} 个同名文件</b>将被自动加后缀保存，不会覆盖已有文件。</div>
+                  <div><b>{plan.conflicts.length} {t('个同名文件')}</b>{t("将被自动加后缀保存，不会覆盖已有文件。")}</div>
                 </div>
               )}
               <table className="table">
-                <thead><tr><th>文件</th><th>类别</th><th style={{ textAlign: 'right' }}>总分</th></tr></thead>
+                <thead><tr><th>{t("文件")}</th><th>{t("类别")}</th><th style={{ textAlign: 'right' }}>{t("总分")}</th></tr></thead>
                 <tbody>
                   {plan.items.slice(0, 60).map((it) => (
                     <tr key={it.photo_id}>
                       <td>
                         {it.dst_rel || it.rel_path}
                         {it.dst_rel && it.dst_rel !== it.rel_path && (
-                          <span className="raw-tag" style={{ marginLeft: 6 }}>来自 {it.rel_path}</span>
+                          <span className="raw-tag" style={{ marginLeft: 6 }}>{t('来自')} {it.rel_path}</span>
                         )}
                       </td>
-                      <td>{cfg?.categories[it.category || ''] || it.category || '—'}</td>
+                      <td>{it.category ? tl(cfg?.categories[it.category] || it.category) : '—'}</td>
                       <td className="num">{Math.round(it.total)}</td>
                     </tr>
                   ))}
                   {plan.raw_items.slice(0, 60).map((it) => (
                     <tr key={`raw-${it.photo_id}`} className="raw-row">
-                      <td>{it.rel_path} <span className="raw-tag">RAW 底片</span></td>
+                      <td>{it.rel_path} <span className="raw-tag">{t("RAW 底片")}</span></td>
                       <td>—</td>
                       <td className="num">—</td>
                     </tr>
@@ -2405,14 +2411,14 @@ export default function App() {
               </table>
               {plan.items.length > 60 && (
                 <div style={{ marginTop: 12, fontSize: 12, color: 'var(--text-3)' }}>
-                  其余 {plan.items.length - 60} 张省略
+                  {t('其余')} {plan.items.length - 60} {t('张省略')}
                 </div>
               )}
             </div>
             <div className="modal-foot">
-              <button className="btn" onClick={() => setShowExport(false)}>取消</button>
+              <button className="btn" onClick={() => setShowExport(false)}>{t("取消")}</button>
               <button className="btn btn-primary" onClick={doExport} disabled={busy || plan.count === 0}>
-                执行导出（{plan.count} 张）
+                {t('执行导出')}（{plan.count} {t('张')}）
               </button>
             </div>
           </div>
@@ -2424,47 +2430,47 @@ export default function App() {
         <div className="modal-backdrop" onClick={() => setShowDelete(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
-              <span className="modal-title">确认物理删除</span>
-              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowDelete(false)} aria-label="关闭"><Icon name="close" size={15} /></button>
+              <span className="modal-title">{t("确认物理删除")}</span>
+              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowDelete(false)} aria-label={t("关闭")}><Icon name="close" size={15} /></button>
             </div>
             <div className="modal-body">
               <div className="warn-strip" style={{ marginTop: 0 }}>
                 <span className="warn-icon"><Icon name="warning" size={16} /></span>
-                <div><b>即将永久删除 {deletePlan.count} 张照片{deletePlan.raw_count > 0 ? ` 和 ${deletePlan.raw_count} 张 RAW 底片` : ''}（{deletePlan.total_size_mb} MB）。</b>不进回收站，无法恢复。</div>
+                <div><b>{t('即将永久删除')} {deletePlan.count} {t('张照片')}{deletePlan.raw_count > 0 ? t(" 和 {0} 张 RAW 底片", deletePlan.raw_count) : ''}（{deletePlan.total_size_mb} MB）。</b>{t("不进回收站，无法恢复。")}</div>
               </div>
               {deletePlan.raw_missing.length > 0 && (
                 <div className="warn-strip" style={{ marginTop: 0 }}>
                   <span className="warn-icon"><Icon name="warning" size={16} /></span>
-                  <div>{deletePlan.raw_missing.length} 张照片未匹配到底片，将只删除照片。</div>
+                  <div>{deletePlan.raw_missing.length} {t('张照片未匹配到底片，将只删除照片。')}</div>
                 </div>
               )}
               <table className="table">
-                <thead><tr><th>文件</th><th>类型</th><th style={{ textAlign: 'right' }}>大小</th></tr></thead>
+                <thead><tr><th>{t("文件")}</th><th>{t("类型")}</th><th style={{ textAlign: 'right' }}>{t("大小")}</th></tr></thead>
                 <tbody>
                   {deletePlan.items.slice(0, 60).map((it) => (
                     <tr key={`p-${it.photo_id}`}>
-                      <td>{it.rel_path}</td><td>照片</td>
+                      <td>{it.rel_path}</td><td>{t("照片")}</td>
                       <td className="num">{(it.size / 1024 / 1024).toFixed(2)} MB</td>
                     </tr>
                   ))}
                   {deletePlan.raw_items.slice(0, 60).map((it) => (
                     <tr key={`r-${it.photo_id}`} className="raw-row">
-                      <td>{it.rel_path} <span className="raw-tag">RAW 底片</span></td>
-                      <td>底片</td><td className="num">{(it.size / 1024 / 1024).toFixed(2)} MB</td>
+                      <td>{it.rel_path} <span className="raw-tag">{t("RAW 底片")}</span></td>
+                      <td>{t("底片")}</td><td className="num">{(it.size / 1024 / 1024).toFixed(2)} MB</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
               {deletePlan.count > 60 && (
                 <div style={{ marginTop: 12, fontSize: 12, color: 'var(--text-3)' }}>
-                  其余 {deletePlan.count - 60} 张省略
+                  {t('其余')} {deletePlan.count - 60} {t('张省略')}
                 </div>
               )}
             </div>
             <div className="modal-foot">
-              <button className="btn" onClick={() => setShowDelete(false)}>取消</button>
+              <button className="btn" onClick={() => setShowDelete(false)}>{t("取消")}</button>
               <button className="btn btn-danger" onClick={doDelete} disabled={busy || deletePlan.count === 0}>
-                永久删除（{deletePlan.count} 张）
+                {t('永久删除')}（{deletePlan.count} {t('张')}）
               </button>
             </div>
           </div>
@@ -2476,23 +2482,19 @@ export default function App() {
         <div className="modal-backdrop" onClick={() => setShowBatchReview(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
-              <span className="modal-title">一键 AI 点评</span>
-              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowBatchReview(false)} aria-label="关闭"><Icon name="close" size={15} /></button>
+              <span className="modal-title">{t("一键 AI 点评")}</span>
+              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowBatchReview(false)} aria-label={t("关闭")}><Icon name="close" size={15} /></button>
             </div>
             <div className="modal-body">
-              <div className="warn-strip">
-                即将对 <b>{batchReviewCount} 张</b>照片调用大模型点评
-                （{batchReviewPending === 'selected' ? '按勾选照片' : '按当前筛选结果'}）。
-                已点评过的照片会命中缓存，<b>不会重复计费</b>；点评结果会按当前权重融合进四维评分与总分。
-              </div>
-              <p className="hint" style={{ marginTop: 12 }}>
-                点评在后台进行，顶部进度条会显示实时进度，完成后列表自动刷新。可以中途点「中止」。
-              </p>
+              <div className="warn-strip">{t("即将对")}<b>{batchReviewCount} {t('张')}</b>{t('照片调用大模型点评')}
+                （{batchReviewPending === 'selected' ? t("按勾选照片") : t("按当前筛选结果")}）。
+                {t('已点评过的照片会命中缓存，')}<b>{t("不会重复计费")}</b>{t("；点评结果会按当前权重融合进四维评分与总分。")}</div>
+              <p className="hint" style={{ marginTop: 12 }}>{t("点评在后台进行，顶部进度条会显示实时进度，完成后列表自动刷新。可以中途点「中止」。")}</p>
             </div>
             <div className="modal-foot">
-              <button className="btn" onClick={() => setShowBatchReview(false)}>取消</button>
+              <button className="btn" onClick={() => setShowBatchReview(false)}>{t("取消")}</button>
               <button className="btn btn-primary" onClick={doBatchReview} disabled={busy || batchReviewCount === 0}>
-                开始点评（{batchReviewCount} 张）
+                {t('开始点评')}（{batchReviewCount} {t('张')}）
               </button>
             </div>
           </div>
@@ -2504,12 +2506,12 @@ export default function App() {
         <div className="modal-backdrop" onClick={() => setShowLlm(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
-              <span className="modal-title">大模型设置</span>
-              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowLlm(false)} aria-label="关闭"><Icon name="close" size={15} /></button>
+              <span className="modal-title">{t("大模型设置")}</span>
+              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowLlm(false)} aria-label={t("关闭")}><Icon name="close" size={15} /></button>
             </div>
             <div className="modal-body">
               <div style={{ marginBottom: 20 }}>
-                <label className="field-label">服务商预设</label>
+                <label className="field-label">{t("服务商预设")}</label>
                 <select
                   className="select" style={{ width: '100%', height: 38 }}
                   value=""
@@ -2518,7 +2520,7 @@ export default function App() {
                     if (p) setCfg((c) => c ? { ...c, llm_base_url: p.base_url, llm_model: p.model } : c)
                   }}
                 >
-                  <option value="">选择预设…</option>
+                  <option value="">{t("选择预设…")}</option>
                   {cfg.presets.map((p) => (
                     <option key={p.base_url} value={p.base_url}>{p.label} — {p.model}</option>
                   ))}
@@ -2532,40 +2534,38 @@ export default function App() {
                 />
               </div>
               <div style={{ marginBottom: 16 }}>
-                <label className="field-label">模型</label>
+                <label className="field-label">{t("模型")}</label>
                 <input
                   className="path-input" style={{ width: '100%' }} value={cfg.llm_model}
                   onChange={(e) => setCfg((c) => c ? { ...c, llm_model: e.target.value } : c)}
                 />
               </div>
               <div style={{ marginBottom: 18 }}>
-                <div className="insp-sub">
-                  AI 评分权重与本地模型权重已移到顶部「评分模式」按钮中统一设置。
-                </div>
+                <div className="insp-sub">{t("AI 评分权重与本地模型权重已移到顶部「评分模式」按钮中统一设置。")}</div>
               </div>
               {/* ---- 本地评分增强：主体构图 / 睁眼度 / U²-Net / pyiqa ---- */}
               <div style={{ marginBottom: 18, padding: 12, border: '1px solid var(--border, #ddd)', borderRadius: 8 }}>
-                <div className="field-label" style={{ marginBottom: 8 }}>本地评分增强</div>
+                <div className="field-label" style={{ marginBottom: 8 }}>{t("本地评分增强")}</div>
                 <label className="remember-key" style={{ marginBottom: 8 }}>
                   <input type="checkbox" checked={cfg.use_subject_detection}
                     onChange={(e) => setCfg((c) => c ? { ...c, use_subject_detection: e.target.checked } : c)} />
-                  <span>人像构图 + 闭眼检测（YuNet，零新增依赖，默认开）</span>
+                  <span>{t("人像构图 + 闭眼检测（YuNet，零新增依赖，默认开）")}</span>
                 </label>
                 <label className="remember-key" style={{ marginBottom: 8 }}>
                   <input type="checkbox" checked={cfg.use_rembg}
                     onChange={(e) => setCfg((c) => c ? { ...c, use_rembg: e.target.checked } : c)} />
-                  <span>U²-Net 主体分割（{cfg.rembg_status?.available ? '已就绪' : '打包版未含，源码环境可用'}）</span>
+                  <span>{t('U²-Net 主体分割')}（{cfg.rembg_status?.available ? t("已就绪") : t("打包版未含，源码环境可用")}）</span>
                 </label>
                 {/* ---- 本地模型自主下载：列表 + 勾选启用 ---- */}
                 <div className="local-model-box">
                   <div className="local-model-head">
-                    <span className="field-label" style={{ margin: 0 }}>本地画质模型</span>
+                    <span className="field-label" style={{ margin: 0 }}>{t("本地画质模型")}</span>
                     <span className={`local-model-badge ${localModels?.models.some((m) => m.active) ? 'on' : ''}`}>
                       {(() => {
                         const on = (localModels?.models || []).filter((m) => m.active)
-                        if (!on.length) return '未启用'
+                        if (!on.length) return t("未启用")
                         // 多个模型同时启用时显示数量（权重在「评分模式」里调）
-                        return on.length === 1 ? on[0].name : `${on.length} 个模型 · 融合`
+                        return on.length === 1 ? on[0].name : t("{0} 个模型 · 融合", on.length)
                       })()}
                     </span>
                   </div>
@@ -2594,16 +2594,16 @@ export default function App() {
                                   // 取消其中一个并不影响其余的。
                                   const others = r.active_metrics.length
                                   notify(want
-                                    ? `已启用 ${m.name}${others > 1 ? `（共 ${others} 个模型，按权重融合）` : ''}`
+                                    ? t('已启用 {0}{1}', m.name, others > 1 ? t('（共 {0} 个模型，按权重融合）', others) : '')
                                     : others > 0
-                                      ? `已停用 ${m.name}，其余模型仍启用`
-                                      : `已停用 ${m.name}，本地画质模型已全部关闭`)
+                                      ? t("已停用 {0}，其余模型仍启用", m.name)
+                                      : t("已停用 {0}，本地画质模型已全部关闭", m.name))
                                 } catch (err) { notify(String(err), 'error') }
                               }} />
                             <span className="local-model-name">{m.name}</span>
-                            <span className="local-model-size">约 {m.size_mb}MB</span>
+                            <span className="local-model-size">{t('约')} {m.size_mb}MB</span>
                             <span className={`local-model-state ${m.installed ? 'ready' : ''}`}>
-                              {m.active ? '使用中' : m.installed ? '已下载' : '未下载'}
+                              {m.active ? t("使用中") : m.installed ? t("已下载") : t("未下载")}
                             </span>
                           </label>
                           <div className="local-model-desc">{m.desc}</div>
@@ -2617,10 +2617,10 @@ export default function App() {
                                   await api.installLocalModel(m.id)
                                   const r = await api.localModels()
                                   setLocalModels(r)
-                                  notify(`开始下载 ${m.name}，可在此查看进度…`)
+                                  notify(t("开始下载 {0}，可在此查看进度…", m.name))
                                 } catch (err) { notify(String(err), 'error') }
                               }}>
-                              下载{m.name.includes('CLIP') ? '（较大）' : ''}并自动启用
+                              {t('下载')}{m.name.includes('CLIP') ? t("（较大）") : ''}{t('并自动启用')}
                             </button>
                           )}
                           {busy && (
@@ -2633,32 +2633,28 @@ export default function App() {
                               <div className="local-model-detail">{localModels?.job.detail}</div>
                               <button className="btn local-model-cancel" onClick={async () => {
                                 try { await api.cancelLocalModel() } catch (err) { notify(String(err), 'error') }
-                              }}>取消下载</button>
+                              }}>{t("取消下载")}</button>
                             </div>
                           )}
                         </div>
                       )
                     })}
-                    {!localModels?.models.length && <div className="insp-sub">加载中…</div>}
+                    {!localModels?.models.length && <div className="insp-sub">{t("加载中…")}</div>}
                   </div>
 
                   {localModels?.job.error && !localModels.job.running && (
                     <div className="local-model-error">
-                      <span>上次下载失败：{localModels.job.error}</span>
+                      <span>{t('上次下载失败：')}{localModels.job.error}</span>
                       <button className="local-model-error-dismiss" onClick={async () => {
                         try {
                           await api.clearLocalModelError()
                           setLocalModels(await api.localModels())
                         } catch (err) { notify(String(err), 'error') }
-                      }}>知道了</button>
+                      }}>{t("知道了")}</button>
                     </div>
                   )}
 
-                  <div className="insp-sub" style={{ marginTop: 6 }}>
-                    首次下载约 200MB 运行环境 + 模型权重，永久保存在本机；下载完成后自动启用。
-                    <b>可同时勾选多个模型</b>，默认等权取平均；各模型权重可在「评分模式」里调整。
-                    某个模型失败不影响其余，与本地画质算子融合后参与评分。
-                  </div>
+                  <div className="insp-sub" style={{ marginTop: 6 }}>{t("首次下载约 200MB 运行环境 + 模型权重，永久保存在本机；下载完成后自动启用。")}<b>{t("可同时勾选多个模型")}</b>{t("，默认等权取平均；各模型权重可在「评分模式」里调整。\n                    某个模型失败不影响其余，与本地画质算子融合后参与评分。")}</div>
                 </div>
               </div>
               <div>
@@ -2666,23 +2662,23 @@ export default function App() {
                 <input
                   className="path-input" style={{ width: '100%' }} type="password"
                   value={(cfg as any).llm_api_key || ''}
-                  placeholder={cfg.llm_has_key ? '已配置（留空则保持不变）' : 'sk-...'}
+                  placeholder={cfg.llm_has_key ? t("已配置（留空则保持不变）") : 'sk-...'}
                   onChange={(e) => setCfg((c) => c ? { ...c, llm_api_key: e.target.value } : c)}
                 />
                 <label className="remember-key" style={{ marginTop: 10 }}>
                   <input type="checkbox" checked={rememberKey}
                     onChange={(e) => setRememberKey(e.target.checked)} />
-                  <span>记住 API Key（写入本机配置，重启后 AI 点评可直接用）</span>
+                  <span>{t("记住 API Key（写入本机配置，重启后 AI 点评可直接用）")}</span>
                 </label>
                 <div className="insp-sub" style={{ marginTop: 6 }}>
                   {rememberKey
-                    ? 'Key 将以 0600 权限保存在本机 ~/.photocurator/settings.json，不会上传或写入数据库。'
-                    : '默认仅保存在服务端内存，重启后需重新填写；勾选「记住」可免重填。'}
+                    ? t("Key 将以 0600 权限保存在本机 ~/.photocurator/settings.json，不会上传或写入数据库。")
+                    : t("默认仅保存在服务端内存，重启后需重新填写；勾选「记住」可免重填。")}
                 </div>
               </div>
             </div>
             <div className="modal-foot">
-              <button className="btn" onClick={() => setShowLlm(false)}>取消</button>
+              <button className="btn" onClick={() => setShowLlm(false)}>{t("取消")}</button>
               <button className="btn btn-primary" onClick={async () => {
                 try {
                   await api.setConfig({
@@ -2694,10 +2690,10 @@ export default function App() {
                     pyiqa_metric: cfg.pyiqa_metric,
                     remember_key: rememberKey,
                   })
-                  notify(rememberKey ? '已保存，Key 将在本机保留' : '已保存')
+                  notify(rememberKey ? t("已保存，Key 将在本机保留") : t("已保存"))
                   setShowLlm(false)
                 } catch (e) { notify(String(e), 'error') }
-              }}>保存</button>
+              }}>{t("保存")}</button>
             </div>
           </div>
         </div>
@@ -2708,20 +2704,20 @@ export default function App() {
         <div className="modal-backdrop" onClick={() => setShowScoring(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
-              <span className="modal-title">评分模式</span>
-              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowScoring(false)} aria-label="关闭"><Icon name="close" size={15} /></button>
+              <span className="modal-title">{t("评分模式")}</span>
+              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowScoring(false)} aria-label={t("关闭")}><Icon name="close" size={15} /></button>
             </div>
             <div className="modal-body">
               <div style={{ marginBottom: 22 }}>
-                <label className="field-label">评分基准</label>
+                <label className="field-label">{t("评分基准")}</label>
                 <div className="score-mode-list">
                   <label className={`score-mode-item ${(cfg.score_mode ?? 'absolute') === 'absolute' ? 'is-on' : ''}`}>
                     <input type="radio" name="score-mode"
                       checked={(cfg.score_mode ?? 'absolute') === 'absolute'}
                       onChange={() => setCfg((c) => c ? { ...c, score_mode: 'absolute' } : c)} />
                     <span className="score-mode-text">
-                      <b>绝对分（推荐）</b>
-                      <small>分数只由照片本身决定，新增照片或重新扫描都不会改变已有分数</small>
+                      <b>{t("绝对分（推荐）")}</b>
+                      <small>{t("分数只由照片本身决定，新增照片或重新扫描都不会改变已有分数")}</small>
                     </span>
                   </label>
                   <label className={`score-mode-item ${cfg.score_mode === 'percentile' ? 'is-on' : ''}`}>
@@ -2729,15 +2725,15 @@ export default function App() {
                       checked={cfg.score_mode === 'percentile'}
                       onChange={() => setCfg((c) => c ? { ...c, score_mode: 'percentile' } : c)} />
                     <span className="score-mode-text">
-                      <b>批次相对分</b>
-                      <small>按本批照片的相对排名打分，适合「挑最好的」；批次成员变化会让所有分数重排</small>
+                      <b>{t("批次相对分")}</b>
+                      <small>{t("按本批照片的相对排名打分，适合「挑最好的」；批次成员变化会让所有分数重排")}</small>
                     </span>
                   </label>
                 </div>
               </div>
 
               <div style={{ marginBottom: 22 }}>
-                <label className="field-label">AI 评分权重</label>
+                <label className="field-label">{t("AI 评分权重")}</label>
                 <div className="weight-slider-row">
                   <input type="range" min={0} max={100} step={5}
                     value={Math.round((cfg.llm_score_weight ?? 0.5) * 100)}
@@ -2745,27 +2741,21 @@ export default function App() {
                       ...c, llm_score_weight: Number(e.target.value) / 100,
                     } : c)} />
                   <span className="weight-slider-val">
-                    本地 {Math.round((1 - (cfg.llm_score_weight ?? 0.5)) * 100)}% · AI {Math.round((cfg.llm_score_weight ?? 0.5) * 100)}%
+                    {t('本地')} {Math.round((1 - (cfg.llm_score_weight ?? 0.5)) * 100)}% · AI {Math.round((cfg.llm_score_weight ?? 0.5) * 100)}%
                   </span>
                 </div>
-                <div className="insp-sub" style={{ marginTop: 6 }}>
-                  AI 点评后四维分数与总分按此权重融合；50/50 即取平均。
-                  调整后对已点评照片重新点评即可按新权重更新。
-                </div>
+                <div className="insp-sub" style={{ marginTop: 6 }}>{t("AI 点评后四维分数与总分按此权重融合；50/50 即取平均。\n                  调整后对已点评照片重新点评即可按新权重更新。")}</div>
               </div>
 
               <div style={{ marginBottom: 8 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <label className="field-label" style={{ margin: 0 }}>本地画质模型权重</label>
-                  <button className="btn btn-sm btn-quiet" onClick={() => setCfg((c) => c ? { ...c, model_weights: {} } : c)}>恢复等权</button>
+                  <label className="field-label" style={{ margin: 0 }}>{t("本地画质模型权重")}</label>
+                  <button className="btn btn-sm btn-quiet" onClick={() => setCfg((c) => c ? { ...c, model_weights: {} } : c)}>{t("恢复等权")}</button>
                 </div>
-                <div className="insp-sub" style={{ margin: '6px 0 10px' }}>
-                  默认等权取平均。数值越大影响越大，只有已下载的模型参与评分；
-                  设置权重后所有模型统一加权融合，需点「重新评分」刷新历史分数。
-                </div>
+                <div className="insp-sub" style={{ margin: '6px 0 10px' }}>{t("默认等权取平均。数值越大影响越大，只有已下载的模型参与评分；\n                  设置权重后所有模型统一加权融合，需点「重新评分」刷新历史分数。")}</div>
                 {(() => {
                   const models = (localModels?.models || []).filter((m) => m.installed)
-                  if (!models.length) return <div className="insp-sub">暂无已下载的本地画质模型，可在「大模型设置」中下载。</div>
+                  if (!models.length) return <div className="insp-sub">{t("暂无已下载的本地画质模型，可在「大模型设置」中下载。")}</div>
                   const weights = cfg.model_weights ?? {}
                   const vals = models.map((m) => weights[m.metric] ?? 5)
                   const sum = vals.reduce((a, b) => a + b, 0)
@@ -2785,7 +2775,7 @@ export default function App() {
               </div>
             </div>
             <div className="modal-foot">
-              <button className="btn" onClick={() => setShowScoring(false)}>取消</button>
+              <button className="btn" onClick={() => setShowScoring(false)}>{t("取消")}</button>
               <button className="btn btn-primary" onClick={async () => {
                 try {
                   const weights: Record<string, number> = {}
@@ -2798,11 +2788,11 @@ export default function App() {
                     model_weights: weights,
                     remember_config: true,
                   })
-                  notify('评分模式已保存')
+                  notify(t("评分模式已保存"))
                   setShowScoring(false)
                   api.getStatus().then(setStatus).catch(() => {})
                 } catch (e) { notify(String(e), 'error') }
-              }}>保存</button>
+              }}>{t("保存")}</button>
             </div>
           </div>
         </div>
@@ -2813,43 +2803,31 @@ export default function App() {
         <div className="modal-backdrop" onClick={() => setShowSpec(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
-              <span className="modal-title">设计规范速查</span>
-              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowSpec(false)} aria-label="关闭"><Icon name="close" size={15} /></button>
+              <span className="modal-title">{t("设计规范速查")}</span>
+              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowSpec(false)} aria-label={t("关闭")}><Icon name="close" size={15} /></button>
             </div>
             <div className="modal-body">
               <div style={{ display: 'grid', gap: 20 }}>
                 <div>
-                  <div className="insp-label">色彩</div>
-                  <p style={{ fontSize: 12, lineHeight: 1.8, color: 'var(--text-2)' }}>
-                    OKLCH 暖调中性灰（chroma 0.005–0.012，色相 60–70）+ 墨黑 + 单一朱红强调。
-                    强调色视觉权重约 10%，只用于入选状态、当前步骤、主操作与焦点环。
-                  </p>
+                  <div className="insp-label">{t("色彩")}</div>
+                  <p style={{ fontSize: 12, lineHeight: 1.8, color: 'var(--text-2)' }}>{t("OKLCH 暖调中性灰（chroma 0.005–0.012，色相 60–70）+ 墨黑 + 单一朱红强调。\n                    强调色视觉权重约 10%，只用于入选状态、当前步骤、主操作与焦点环。")}</p>
                 </div>
                 <div>
-                  <div className="insp-label">字体</div>
-                  <p style={{ fontSize: 12, lineHeight: 1.8, color: 'var(--text-2)' }}>
-                    三族分工：展示衬线（Iowan Old Style / Songti SC）· UI 系统无衬线（Segoe UI Variable / PingFang SC）
-                    · 数值 DIN（Bahnschrift）。分数启用 tabular-nums 对齐。
-                  </p>
+                  <div className="insp-label">{t("字体")}</div>
+                  <p style={{ fontSize: 12, lineHeight: 1.8, color: 'var(--text-2)' }}>{t("三族分工：展示衬线（Iowan Old Style / Songti SC）· UI 系统无衬线（Segoe UI Variable / PingFang SC）\n                    · 数值 DIN（Bahnschrift）。分数启用 tabular-nums 对齐。")}</p>
                 </div>
                 <div>
-                  <div className="insp-label">空间</div>
-                  <p style={{ fontSize: 12, lineHeight: 1.8, color: 'var(--text-2)' }}>
-                    4pt 基准（4/8/12/16/24/32/48），开放网格 + 1px 细线分区，不用卡片套卡片。
-                    照片网格用自适应列数。
-                  </p>
+                  <div className="insp-label">{t("空间")}</div>
+                  <p style={{ fontSize: 12, lineHeight: 1.8, color: 'var(--text-2)' }}>{t("4pt 基准（4/8/12/16/24/32/48），开放网格 + 1px 细线分区，不用卡片套卡片。\n                    照片网格用自适应列数。")}</p>
                 </div>
                 <div>
-                  <div className="insp-label">无障碍</div>
-                  <p style={{ fontSize: 12, lineHeight: 1.8, color: 'var(--text-2)' }}>
-                    WCAG AA 对比度、完整键盘可达、状态由形状 + 文字而非仅颜色表达、
-                    2px 焦点环、遵循 prefers-reduced-motion。
-                  </p>
+                  <div className="insp-label">{t("无障碍")}</div>
+                  <p style={{ fontSize: 12, lineHeight: 1.8, color: 'var(--text-2)' }}>{t("WCAG AA 对比度、完整键盘可达、状态由形状 + 文字而非仅颜色表达、\n                    2px 焦点环、遵循 prefers-reduced-motion。")}</p>
                 </div>
               </div>
             </div>
             <div className="modal-foot">
-              <button className="btn btn-primary" onClick={() => setShowSpec(false)}>知道了</button>
+              <button className="btn btn-primary" onClick={() => setShowSpec(false)}>{t("知道了")}</button>
             </div>
           </div>
         </div>
@@ -2863,28 +2841,25 @@ export default function App() {
             <div className="ctx-title">{ctxMenu.photo.name}</div>
             {ctxMenu.photo.group_id && ctxMenu.photo.group_size > 1 && (
               <button onClick={() => { expandStack(ctxMenu.photo.group_id!); setCtxMenu(null) }}>
-                展开相似组（{ctxMenu.photo.group_size} 张） <span>选择导出哪一张</span>
+                {t('展开相似组')}（{ctxMenu.photo.group_size} {t('张')}） <span>{t("选择导出哪一张")}</span>
               </button>
             )}
-            <button onClick={() => openInfo(ctxMenu.photo)}>
-              图片详细信息 <span>拍摄参数 · 文件大小</span>
+            <button onClick={() => openInfo(ctxMenu.photo)}>{t("图片详细信息")}<span>{t("拍摄参数 · 文件大小")}</span>
             </button>
-            <button onClick={() => { setLightboxId(ctxMenu.photo.id); resetView(); setCtxMenu(null) }}>
-              全屏预览原图 <span>ESC 退出 · ←→ 切换</span>
+            <button onClick={() => { setLightboxId(ctxMenu.photo.id); resetView(); setCtxMenu(null) }}>{t("全屏预览原图")}<span>{t("ESC 退出 · ←→ 切换")}</span>
             </button>
             <button onClick={() => {
               const id = ctxMenu.photo.id
               setCtxMenu(null)
               api.revealFile(id).catch((e) => notify(String(e), 'error'))
-            }}>
-              打开文件所在位置 <span>在资源管理器中选中</span>
+            }}>{t("打开文件所在位置")}<span>{t("在资源管理器中选中")}</span>
             </button>
             <div className="ctx-sep" />
             <button onClick={() => { toggleSelect(ctxMenu.photo.id); setCtxMenu(null) }}>
-              {selected.has(ctxMenu.photo.id) ? '取消勾选' : '加入勾选'}
+              {selected.has(ctxMenu.photo.id) ? t("取消勾选") : t("加入勾选")}
             </button>
             <button onClick={() => { toggleExclude(ctxMenu.photo.id); setCtxMenu(null) }}>
-              {excluded.has(ctxMenu.photo.id) ? '恢复图片' : '排除图片'}
+              {excluded.has(ctxMenu.photo.id) ? t("恢复图片") : t("排除图片")}
             </button>
           </div>
         </>
@@ -2895,41 +2870,41 @@ export default function App() {
         <div className="modal-backdrop" onClick={() => setShowInfo(false)}>
           <div className="modal info-modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
-              <h3 className="modal-title">图片详细信息</h3>
-              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowInfo(false)} aria-label="关闭"><Icon name="close" size={15} /></button>
+              <h3 className="modal-title">{t("图片详细信息")}</h3>
+              <button className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => setShowInfo(false)} aria-label={t("关闭")}><Icon name="close" size={15} /></button>
             </div>
             <div className="info-body">
               <div className="info-preview">
                 <img src={`/api/preview/${detail.id}`} alt={detail.rel_path} />
               </div>
               <div className="info-fields">
-                <div className="info-group-title">文件</div>
+                <div className="info-group-title">{t("文件")}</div>
                 <div className="info-grid">
-                  <div className="info-k">文件名</div><div className="info-v">{detail.rel_path.split(/[\\/]/).pop()}</div>
-                  <div className="info-k">完整路径</div><div className="info-v info-path" title={detail.path}>{detail.path}</div>
-                  <div className="info-k">文件大小</div><div className="info-v">{formatSize(Number(detail.exif.file_size) || null)}</div>
-                  <div className="info-k">像素尺寸</div><div className="info-v">{detail.width} × {detail.height}</div>
-                  <div className="info-k">格式</div><div className="info-v">{detail.format?.toUpperCase() || '—'}</div>
+                  <div className="info-k">{t("文件名")}</div><div className="info-v">{detail.rel_path.split(/[\\/]/).pop()}</div>
+                  <div className="info-k">{t("完整路径")}</div><div className="info-v info-path" title={detail.path}>{detail.path}</div>
+                  <div className="info-k">{t("文件大小")}</div><div className="info-v">{formatSize(Number(detail.exif.file_size) || null)}</div>
+                  <div className="info-k">{t("像素尺寸")}</div><div className="info-v">{detail.width} × {detail.height}</div>
+                  <div className="info-k">{t("格式")}</div><div className="info-v">{detail.format?.toUpperCase() || '—'}</div>
                 </div>
-                <div className="info-group-title">拍摄参数</div>
+                <div className="info-group-title">{t("拍摄参数")}</div>
                 <div className="info-grid">
                   {([
-                    ['拍摄时间', detail.exif.taken_at],
-                    ['相机', detail.exif.camera],
-                    ['镜头', detail.exif.lens],
-                    ['焦距', detail.exif.focal_length != null ? `${detail.exif.focal_length} mm` : null],
-                    ['等效焦距', detail.exif.focal_length_35mm != null ? `${detail.exif.focal_length_35mm} mm` : null],
-                    ['光圈', detail.exif.aperture != null ? `f/${detail.exif.aperture}` : null],
-                    ['快门', detail.exif.shutter],
+                    [t("拍摄时间"), detail.exif.taken_at],
+                    [t("相机"), detail.exif.camera],
+                    [t("镜头"), detail.exif.lens],
+                    [t("焦距"), detail.exif.focal_length != null ? `${detail.exif.focal_length} mm` : null],
+                    [t("等效焦距"), detail.exif.focal_length_35mm != null ? `${detail.exif.focal_length_35mm} mm` : null],
+                    [t("光圈"), detail.exif.aperture != null ? `f/${detail.exif.aperture}` : null],
+                    [t("快门"), detail.exif.shutter],
                     ['ISO', detail.exif.iso],
-                    ['曝光补偿', detail.exif.exposure_bias != null ? `${Number(detail.exif.exposure_bias) > 0 ? '+' : ''}${detail.exif.exposure_bias} EV` : null],
-                    ['曝光模式', detail.exif.exposure_program],
-                    ['测光模式', detail.exif.metering_mode],
-                    ['白平衡', detail.exif.white_balance],
-                    ['闪光灯', detail.exif.flash],
-                    ['色彩空间', detail.exif.color_space],
-                    ['机身序列号', detail.exif.body_serial],
-                    ['快门次数', detail.exif.shutter_count != null ? `${detail.exif.shutter_count} 次` : '未记录（相机未写入）'],
+                    [t("曝光补偿"), detail.exif.exposure_bias != null ? `${Number(detail.exif.exposure_bias) > 0 ? '+' : ''}${detail.exif.exposure_bias} EV` : null],
+                    [t("曝光模式"), detail.exif.exposure_program],
+                    [t("测光模式"), detail.exif.metering_mode],
+                    [t("白平衡"), detail.exif.white_balance],
+                    [t("闪光灯"), detail.exif.flash],
+                    [t("色彩空间"), detail.exif.color_space],
+                    [t("机身序列号"), detail.exif.body_serial],
+                    [t("快门次数"), detail.exif.shutter_count != null ? t("{0} 次", detail.exif.shutter_count) : t("未记录（相机未写入）")],
                   ] as [string, string | number | null | undefined][]).map(([k, v]) => (
                     <div key={k} className="info-pair">
                       <div className="info-k">{k}</div>
@@ -2940,8 +2915,8 @@ export default function App() {
               </div>
             </div>
             <div className="modal-foot">
-              <button onClick={() => { setShowInfo(false); setLightboxId(detail.id); resetView() }}>全屏预览</button>
-              <button className="btn btn-primary" onClick={() => setShowInfo(false)}>关闭</button>
+              <button onClick={() => { setShowInfo(false); setLightboxId(detail.id); resetView() }}>{t("全屏预览")}</button>
+              <button className="btn btn-primary" onClick={() => setShowInfo(false)}>{t("关闭")}</button>
             </div>
           </div>
         </div>
@@ -2960,40 +2935,40 @@ export default function App() {
             </span>
             {/* 可点击星级覆写 + 收藏 + 删除，直接放在顶部，与照片主体分离不遮挡 */}
             <div className="lightbox-edit-tools">
-              <span className="lb-star-group" title="点击星级覆写分数">
+              <span className="lb-star-group" title={t("点击星级覆写分数")}>
                 {[1, 2, 3, 4, 5].map((n) => (
                   <button
                     key={n}
                     className={`lb-star-btn${n <= lbStar ? ' is-on' : ''}`}
                     disabled={!lbPhoto}
                     onClick={() => lbPhoto && setLightboxStar(lbPhoto, n)}
-                    title={`覆写为 ${n} 星（${starToScore(n)} 分）`}
+                    title={t("覆写为 {0} 星（{1} 分）", n, starToScore(n))}
                   >★</button>
                 ))}
               </span>
               {lbPhoto?.total != null && (
-                <span className="lightbox-score-num" title="当前分数">{Math.round(lbPhoto.total)}</span>
+                <span className="lightbox-score-num" title={t("当前分数")}>{Math.round(lbPhoto.total)}</span>
               )}
               <span className="lb-tool-sep" />
               <button
                 className={`lb-tool${lbPhoto?.favorite ? ' is-fav' : ''}`}
                 disabled={!lbPhoto}
                 onClick={() => lbPhoto && toggleFavorite(lbPhoto)}
-                title={lbPhoto?.favorite ? '取消收藏' : '收藏这张'}
-              ><Icon name={lbPhoto?.favorite ? 'heartFill' : 'heart'} size={14} /> {lbPhoto?.favorite ? '已收藏' : '收藏'}</button>
+                title={lbPhoto?.favorite ? t("取消收藏") : t("收藏这张")}
+              ><Icon name={lbPhoto?.favorite ? 'heartFill' : 'heart'} size={14} /> {lbPhoto?.favorite ? t("已收藏") : t("收藏")}</button>
               <button
                 className="lb-tool lb-delete"
                 disabled={!lbPhoto}
                 onClick={() => lbPhoto && deleteOne(lbPhoto)}
-                title="永久删除这张照片（不进回收站）"
-              >删除</button>
+                title={t("永久删除这张照片（不进回收站）")}
+              >{t("删除")}</button>
             </div>
             <div className="lightbox-actions">
-              <button onClick={() => zoomAt(1 / 1.2)} title="缩小" aria-label="缩小"><Icon name="zoomOut" size={16} /></button>
+              <button onClick={() => zoomAt(1 / 1.2)} title={t("缩小")} aria-label={t("缩小")}><Icon name="zoomOut" size={16} /></button>
               <span className="lightbox-zoom">{Math.round(lightboxZoom * 100)}%</span>
-              <button onClick={() => zoomAt(1.2)} title="放大" aria-label="放大"><Icon name="zoomIn" size={16} /></button>
-              {lightboxZoom !== 1 && <button onClick={resetView} title="还原 (0)" aria-label="还原"><Icon name="reset" size={16} /></button>}
-              <button onClick={() => setLightboxId(null)} title="关闭 ESC" aria-label="关闭"><Icon name="close" size={16} /></button>
+              <button onClick={() => zoomAt(1.2)} title={t("放大")} aria-label={t("放大")}><Icon name="zoomIn" size={16} /></button>
+              {lightboxZoom !== 1 && <button onClick={resetView} title={t("还原 (0)")} aria-label={t("还原")}><Icon name="reset" size={16} /></button>}
+              <button onClick={() => setLightboxId(null)} title={t("关闭 ESC")} aria-label={t("关闭")}><Icon name="close" size={16} /></button>
             </div>
           </div>
           <div
@@ -3012,20 +2987,18 @@ export default function App() {
             onMouseUp={() => { dragRef.current = null }}
             onMouseLeave={() => { dragRef.current = null }}
           >
-            <button className="lightbox-nav prev" onClick={() => stepLightbox(-1)} disabled={photos.length < 2} title="上一张 ←" aria-label="上一张"><Icon name="chevronLeft" size={26} /></button>
+            <button className="lightbox-nav prev" onClick={() => stepLightbox(-1)} disabled={photos.length < 2} title={t("上一张 ←")} aria-label={t("上一张")}><Icon name="chevronLeft" size={26} /></button>
             <img
               src={`/api/preview/${lightboxId}`}
-              alt="原图预览"
+              alt={t("原图预览")}
               className={lightboxZoom > 1 ? 'zoomed' : ''}
               style={{ transform: `translate(${lightboxPan.x}px, ${lightboxPan.y}px) scale(${lightboxZoom})` }}
               onDoubleClick={(e) => { e.stopPropagation(); resetView() }}
               draggable={false}
             />
-            <button className="lightbox-nav next" onClick={() => stepLightbox(1)} disabled={photos.length < 2} title="下一张 →" aria-label="下一张"><Icon name="chevronRight" size={26} /></button>
+            <button className="lightbox-nav next" onClick={() => stepLightbox(1)} disabled={photos.length < 2} title={t("下一张 →")} aria-label={t("下一张")}><Icon name="chevronRight" size={26} /></button>
           </div>
-          <div className="lightbox-hint" onClick={(e) => e.stopPropagation()}>
-            滚轮缩放 · 放大后拖动 · 双击还原 · ESC 关闭 · ← → 切换
-          </div>
+          <div className="lightbox-hint" onClick={(e) => e.stopPropagation()}>{t("滚轮缩放 · 放大后拖动 · 双击还原 · ESC 关闭 · ← → 切换")}</div>
         </div>
         )
       })()}

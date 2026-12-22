@@ -76,6 +76,51 @@ def test_validate_review_accepts_good_payload() -> None:
     assert ok, problems
 
 
+def test_validate_review_accepts_bilingual_payload() -> None:
+    """双语点评（中文字段 + 英文字段）应通过校验。"""
+    obj = {
+        "category": "portrait",
+        "dimensions": {"technical": 82, "perceptual": 78, "composition": 74, "aesthetic": 88},
+        "comment": "侧逆光，轮廓清晰。",
+        "comment_en": "Rim light, clean silhouette.",
+        "issues": ["背景杂乱"],
+        "issues_en": ["Cluttered background"],
+        "post_process": [
+            {"tool": "Lightroom", "param": "曝光", "param_en": "Exposure",
+             "value": "+0.3EV", "value_en": "+0.3EV"},
+        ],
+        "keep": True,
+    }
+    ok, problems = validate_review(obj)
+    assert ok, problems
+
+
+def test_validate_review_accepts_legacy_chinese_only_payload() -> None:
+    """旧版纯中文 payload（无英文字段）仍须通过校验，兼容历史缓存。"""
+    obj = {
+        "category": "portrait",
+        "dimensions": {"technical": 82, "perceptual": 78, "composition": 74, "aesthetic": 88},
+        "comment": "侧逆光，轮廓清晰。",
+        "issues": ["背景杂乱"],
+        "post_process": [{"tool": "Lightroom", "param": "曝光", "value": "+0.3EV"}],
+        "keep": True,
+    }
+    ok, problems = validate_review(obj)
+    assert ok, problems
+
+
+def test_validate_review_rejects_bad_english_types() -> None:
+    """英文字段给了但类型错误时应校验失败。"""
+    obj = {
+        "category": "portrait",
+        "dimensions": {"technical": 82, "perceptual": 78, "composition": 74, "aesthetic": 88},
+        "comment": "x", "comment_en": 123, "issues": [], "post_process": [], "keep": True,
+    }
+    ok, problems = validate_review(obj)
+    assert not ok
+    assert any("comment_en" in p for p in problems)
+
+
 def test_validate_review_rejects_missing_fields() -> None:
     """缺字段要报错。"""
     ok, problems = validate_review({"category": "portrait"})
@@ -236,6 +281,20 @@ def test_review_prompt_has_cos_vs_portrait_guidance() -> None:
         assert keyword in REVIEW_PROMPT, f"Prompt 缺少 Cos 判别关键词：{keyword}"
     # 必须明确「美瞳不能单独判 Cos」——现代写真也常戴美瞳
     assert "瞳色单独不足以判 cos" in REVIEW_PROMPT
+
+
+def test_review_prompt_requires_bilingual_output() -> None:
+    """Prompt 必须要求中英双语输出，且 schema 含英文字段、版本号已递增。"""
+    from photocurator.llm.prompts import REVIEW_PROMPT, REVIEW_SCHEMA
+
+    for keyword in ("comment_en", "issues_en", "param_en", "value_en", "语言要求"):
+        assert keyword in REVIEW_PROMPT, f"Prompt 缺少双语要求：{keyword}"
+    assert "comment_en" in REVIEW_SCHEMA["properties"]
+    assert "issues_en" in REVIEW_SCHEMA["properties"]
+    pp = REVIEW_SCHEMA["properties"]["post_process"]["items"]["properties"]
+    assert "param_en" in pp and "value_en" in pp
+    # 缓存 key 依赖版本号，双语化必须递增，否则旧缓存命中后仍是纯中文
+    assert PROMPT_VERSION == "review-v6"
 
 
 def test_quota_exhausted_is_not_retried() -> None:

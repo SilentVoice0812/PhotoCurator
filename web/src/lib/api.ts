@@ -34,8 +34,10 @@ export interface LlmReview {
   category?: string
   dimensions?: Partial<Dims>
   comment?: string
+  comment_en?: string
   issues?: string[]
-  post_process?: { tool: string; param: string; value: string }[]
+  issues_en?: string[]
+  post_process?: { tool: string; param: string; value: string; param_en?: string; value_en?: string }[]
   keep?: boolean
 }
 

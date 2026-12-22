@@ -136,6 +136,17 @@ button { cursor: pointer; }
 }
 .icon-btn:hover { background: var(--ink-100); color: var(--text-1); }
 .icon-btn[aria-pressed="true"] { border-color: var(--line); background: var(--ink-100); }
+/* 语言切换：窄按钮，显示当前语言（中 / EN）；切换英文时加下划线强调。 */
+.lang-btn {
+  min-width: 36px; height: 36px; padding: 0 8px;
+  display: grid; place-items: center;
+  border: 1px solid var(--line); border-radius: var(--r);
+  background: transparent; color: var(--text-2);
+  font: 600 12px/1 var(--font-data); letter-spacing: .04em;
+  cursor: pointer;
+}
+.lang-btn:hover { background: var(--ink-100); color: var(--text-1); }
+.lang-btn.is-en { color: var(--accent, var(--text-1)); }
 
 .workspace { display: grid; grid-template-columns: 176px minmax(0, 1fr) 350px; min-height: 0; }
 .rail { border-right: 1px solid var(--line); background: var(--surface); padding: var(--s4) 0; overflow: auto; }

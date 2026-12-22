@@ -1,5 +1,7 @@
 # PhotoCurator
 
+简体中文 | [English](README.en.md)
+
 Windows / macOS 桌面端 **照片评分 · 分类 · 点评 · 筛选导出** 工具。
 
 按照片题材自动选择评分体系，用本地可解释算法给出多维度分数与扣分原因，
@@ -34,11 +36,11 @@ flowchart TD
 不想装 Python / Node 的普通用户直接用桌面版：打开
 [GitHub Releases 最新版](https://github.com/SilentVoice0812/PhotoCurator/releases/latest)，按系统选一个：
 
-| 系统 | 架构 | 下载（v1.0.0 首个正式版） |
+| 系统 | 架构 | 下载（v1.1.0） |
 |---|---|---|
-| Windows 10/11 | x64 | `PhotoCurator_v1.0.0_Windows_x64.zip`（[直链](https://github.com/SilentVoice0812/PhotoCurator/releases/download/v1.0.0/PhotoCurator_v1.0.0_Windows_x64.zip)） |
-| macOS | Apple Silicon（M1/M2/M3/M4） | `PhotoCurator_macOS_arm64.dmg`（[直链](https://github.com/SilentVoice0812/PhotoCurator/releases/download/v1.0.0/PhotoCurator_macOS_arm64.dmg)）或同名 `.zip` |
-| macOS | Intel | `PhotoCurator_macOS_x86_64.dmg`（[直链](https://github.com/SilentVoice0812/PhotoCurator/releases/download/v1.0.0/PhotoCurator_macOS_x86_64.dmg)）或同名 `.zip` |
+| Windows 10/11 | x64 | `PhotoCurator_v1.1.0_Windows_x64.zip`（[直链](https://github.com/SilentVoice0812/PhotoCurator/releases/download/v1.1.0/PhotoCurator_v1.1.0_Windows_x64.zip)） |
+| macOS | Apple Silicon（M1/M2/M3/M4） | `PhotoCurator_macOS_arm64.dmg`（[直链](https://github.com/SilentVoice0812/PhotoCurator/releases/download/v1.1.0/PhotoCurator_macOS_arm64.dmg)）或同名 `.zip` |
+| macOS | Intel | `PhotoCurator_macOS_x86_64.dmg`（[直链](https://github.com/SilentVoice0812/PhotoCurator/releases/download/v1.1.0/PhotoCurator_macOS_x86_64.dmg)）或同名 `.zip` |
 
 macOS 不确定芯片：点左上角苹果菜单 →「关于本机」，Apple Silicon 选 `arm64`，Intel 选 `x86_64`；不要用 Rosetta 跨架构运行，选对应版本即可。
 
@@ -58,10 +60,14 @@ macOS 不确定芯片：点左上角苹果菜单 →「关于本机」，Apple S
 - 缩略图列表以**真实文件为准**：原图被删除/移走后该记录自动从列表和相似组展开区消失，不会留下黑块（评分记录仍保留在历史库里，需要排错时可用 `/api/photos?include_missing=true` 查看）。
 - 相似组展开后点击某张缩略图 = **置顶为该组代表**（顶部显示「顶」），同时自动作为导出候选；置顶结果会保存，重开仍在。
 - 默认**完全离线可用**：本地评分、分类、去重、导出不需要联网，也不需要 API Key。
+- **界面语言**：右上角 `中 / EN` 按钮可在中文 / 英文间即时切换，选择会保存在本机（翻译缺失时自动回退中文）。
+- **AI 点评双语**：AI 点评会同时返回中文与英文两套文案（整体点评、问题清单、后期建议），
+  切换界面语言后点评内容会跟着切换。Prompt 升级为 `review-v6`；**旧缓存**（v5 及更早、
+  只有中文）仍会显示中文并自动回退，对这类照片点一次「重新 AI 点评」即可拿到中英双语结果。
 - AI 点评与 pyiqa 学术画质模型是**可选增强**：在设置里填 MiniMax 兼容的 `base_url` / `api_key` / `model` 才启用 AI；
   pyiqa（MUSIQ / CLIP-IQA+）可在设置里一键下载，失败会自动降级为本地算法分，不影响主流程。
   macOS 上使用 pyiqa 需要本机有 Python 3，可用环境变量 `PHOTOCURATOR_PYTHON=/path/to/python3` 指定解释器。
-- 校验完整性（可选）：Windows 用 `certutil -hashfile PhotoCurator_v1.0.0_Windows_x64.zip SHA256`，
+- 校验完整性（可选）：Windows 用 `certutil -hashfile PhotoCurator_v1.1.0_Windows_x64.zip SHA256`，
   macOS 用 `shasum -a 256 PhotoCurator_macOS_arm64.dmg`；结果与 Release 页对应 `.sha256` 文件一致即可。
 
 需要改代码或跑 CLI 时再按下面的源码方式准备环境。
@@ -548,12 +554,12 @@ pyinstaller photocurator.spec --noconfirm --clean \
 # 产物：dist_v24/PhotoCurator/PhotoCurator.exe（目录约 387 MB，zip 约 180 MB）
 ```
 
-GitHub Releases 的 Windows `v1.0.0` 预编译包就是由 `dist_v24/PhotoCurator/` 压缩生成的，
-前端 `web/dist` 在打包前已构建（先 `cd web && npm run build`），包内页面哈希与源码构建产物一致。
+GitHub Releases 的 Windows `v1.1.0` 预编译包由 `dist_v27/PhotoCurator/` 压缩生成（一键脚本
+`tools/package_local.py`：构建前端 → PyInstaller → zip → sha256），包内页面哈希与源码构建产物一致。
 
 macOS 不能从 Windows 交叉编译，因此改用 GitHub Actions：`.github/workflows/build-macos.yml`
 在 `macos-15-intel` 与 `macos-15`（Apple Silicon）runner 上构建 `PhotoCurator.app`，
-再生成 dmg / zip 并上传到同一个 `v1.0.0` Release。需要重出包时在 Actions 页手动点 **Run workflow**。
+再生成 dmg / zip 并上传到同一个 `v1.1.0` Release。需要重出包时在 Actions 页手动点 **Run workflow**。
 
 - onedir 布局：Windows 的 `PhotoCurator.exe` 约 15 MB、整个目录约 387 MB（含 CLIP int8 模型 91 MB、
   onnxruntime、OpenCV/NumPy 运行时）；macOS 产出 `PhotoCurator.app`，dmg 约 70~97 MB。都不需要用户安装 Python。
